@@ -614,7 +614,14 @@ fn first_frame(
     managed: Option<&Arc<ManagedVideoControl>>,
 ) -> Result<Option<frame::Video>, ManagedVideoError> {
     let Some(control) = managed else {
-        return Ok(frames.flatten().next());
+        for frame in frames {
+            match frame {
+                Ok(frame) => return Ok(Some(frame)),
+                Err(error) if error.is_hardware_transfer() => return Ok(None),
+                Err(_) => {}
+            }
+        }
+        return Ok(None);
     };
     if let Some(error) = control.terminal() {
         return Err(error);
@@ -2561,6 +2568,22 @@ mod managed_frame_tests {
         .into_iter();
         assert!(first_frame(&mut frames, None).unwrap().is_some());
         assert!(frames.next().is_none());
+    }
+
+    #[test]
+    fn ordinary_first_frame_stops_on_the_first_hardware_transfer() {
+        let pulls = Cell::new(0);
+        let mut frames = std::iter::from_fn(|| {
+            let pull = pulls.get();
+            pulls.set(pull + 1);
+            if pull == 0 {
+                Some(Err(cap_video_decode::FrameError::HardwareTransfer))
+            } else {
+                Some(Ok(frame::Video::empty()))
+            }
+        });
+        assert!(first_frame(&mut frames, None).unwrap().is_none());
+        assert_eq!(pulls.get(), 1);
     }
 
     #[test]

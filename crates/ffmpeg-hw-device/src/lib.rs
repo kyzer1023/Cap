@@ -9,7 +9,7 @@ use std::{
 };
 
 use ffmpeg::{
-    codec,
+    codec::{self, decoder::Video as CodecVideo},
     frame::{self, Video},
     sys::{
         AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX, AVBufferRef, AVCodecContext, AVCodecHWConfig,
@@ -96,11 +96,19 @@ fn select_vaapi_render_node() -> Option<String> {
     select_vaapi_node(nodes)
 }
 
-fn vaapi_open_error(code: i32) -> &'static str {
-    if code == -ffmpeg::error::EACCES {
-        "vaapi device permission denied"
-    } else {
-        "failed to create hw device context"
+/// FFmpeg's VAAPI backend can return `EINVAL` when `open` on the render node
+/// fails, so the create code is not a permission check. Opening the node
+/// ourselves reports the kernel error.
+fn vaapi_node_failure(node: &str) -> &'static str {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            "vaapi device permission denied"
+        }
+        _ => "failed to create hw device context",
     }
 }
 
@@ -154,9 +162,8 @@ unsafe extern "C" fn get_format(
     }
 }
 
-/// Points the codec context at [`get_format`] and at the state it reads the
-/// expected format from. The state outlives the context as long as the
-/// context is freed before the [`HwDevice`] holding the `Arc`.
+/// Points the codec context at [`get_format`]. [`HwDevice`] owns both the
+/// context and this state, and detaches the callback before either is freed.
 unsafe fn install_get_format(context: *mut AVCodecContext, state: &Arc<HwCallbackState>) {
     unsafe {
         (*context).get_format = Some(get_format);
@@ -164,12 +171,26 @@ unsafe fn install_get_format(context: *mut AVCodecContext, state: &Arc<HwCallbac
     }
 }
 
+unsafe fn detach_callback(context: *mut AVCodecContext) {
+    unsafe {
+        if !context.is_null() {
+            (*context).get_format = None;
+            (*context).opaque = null_mut();
+        }
+    }
+}
+
 pub struct HwDevice {
     pub device_type: AVHWDeviceType,
+    decoder: Option<CodecVideo>,
     ctx: *mut AVBufferRef,
     state: Arc<HwCallbackState>,
     downloads: AtomicUsize,
 }
+
+// `ctx` is only unreferenced from Drop. Callback flags are atomic, and the
+// decoder context moves with this value.
+unsafe impl Send for HwDevice {}
 
 fn linux_gpu_frames() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -206,10 +227,22 @@ impl HwDevice {
         self.downloads.load(Ordering::Relaxed)
     }
 
+    pub fn video(&self) -> &CodecVideo {
+        self.decoder
+            .as_ref()
+            .expect("hardware device owns its decoder")
+    }
+
+    pub fn video_mut(&mut self) -> &mut CodecVideo {
+        self.decoder
+            .as_mut()
+            .expect("hardware device owns its decoder")
+    }
+
     /// `Ok(Some)` is a software frame downloaded from the device.
-    /// `Ok(None)` means `src` is already a CPU frame to use, or a CUDA
-    /// surface left on the device.
-    /// `Err` means `src` must not be treated as CPU-readable.
+    /// `Ok(None)` means `src` is already a CPU frame, or a CUDA surface left
+    /// on the device because `CAP_LINUX_GPU_FRAMES=1`.
+    /// `Err` means `src` must not be published as a frame.
     pub fn get_hwframe(&self, src: &Video) -> Result<Option<Video>, &'static str> {
         let expected = hw_format_pixel(self.state.hw_format);
         if src.format() == expected {
@@ -221,7 +254,10 @@ impl HwDevice {
                 self.downloads.fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(downloaded));
             }
-            return Ok(transfer_frame(src, None));
+            return match transfer_frame(src, None) {
+                Some(frame) if cpu_readable(frame.format()) => Ok(Some(frame)),
+                _ => Err("hardware frame transfer failed"),
+            };
         }
         if !cpu_readable(src.format()) {
             return Err("hardware frame format mismatch");
@@ -301,29 +337,39 @@ fn download_vaapi_frame(src: &Video) -> Result<Video, &'static str> {
 
 impl Drop for HwDevice {
     fn drop(&mut self) {
+        if let Some(decoder) = self.decoder.as_mut() {
+            unsafe { detach_callback(decoder.as_mut_ptr()) };
+        }
         unsafe {
-            av_buffer_unref(&mut self.ctx);
+            if !self.ctx.is_null() {
+                av_buffer_unref(&mut self.ctx);
+            }
         }
     }
 }
 
 pub trait CodecContextExt {
-    fn try_use_hw_device(&mut self, device_type: AVHWDeviceType) -> Result<HwDevice, &'static str> {
+    fn try_use_hw_device(self, device_type: AVHWDeviceType) -> Result<HwDevice, &'static str>
+    where
+        Self: Sized,
+    {
         self.try_use_hw_device_with(device_type, None)
     }
 
     /// `vaapi_node` overrides [`resolve_vaapi_node`] for VAAPI. Other device
-    /// types ignore it and keep FFmpeg's default device.
+    /// types ignore it and keep FFmpeg's default device. The returned device
+    /// owns the decoder, so dropping it cannot leave `get_format` pointing at
+    /// freed callback state.
     fn try_use_hw_device_with(
-        &mut self,
+        self,
         device_type: AVHWDeviceType,
         vaapi_node: Option<&str>,
     ) -> Result<HwDevice, &'static str>;
 }
 
-impl CodecContextExt for codec::decoder::decoder::Decoder {
+impl CodecContextExt for CodecVideo {
     fn try_use_hw_device_with(
-        &mut self,
+        mut self,
         device_type: AVHWDeviceType,
         vaapi_node: Option<&str>,
     ) -> Result<HwDevice, &'static str> {
@@ -337,6 +383,7 @@ impl CodecContextExt for codec::decoder::decoder::Decoder {
                 return Err("no hw config");
             };
 
+            let mut resolved_node = None;
             let device_node = if device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
                 let Some(resolved) = resolve_vaapi_node(
                     vaapi_node,
@@ -350,6 +397,7 @@ impl CodecContextExt for codec::decoder::decoder::Decoder {
                     return Err("vaapi render node unavailable");
                 }
                 info!(node = %resolved, "opening VAAPI decode device");
+                resolved_node = Some(resolved.clone());
                 Some(CString::new(resolved).map_err(|_| "vaapi render node path")?)
             } else {
                 None
@@ -370,10 +418,14 @@ impl CodecContextExt for codec::decoder::decoder::Decoder {
                 av_hwdevice_ctx_create(&mut hw_device_ctx, device_type, device, options, 0);
             av_dict_free(&mut options);
             if created < 0 {
-                let error = vaapi_open_error(created);
-                if device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
-                    warn!(code = created, "{error}, using software decode");
+                if device_type != AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
+                    return Err("failed to create hw device context");
                 }
+                let error = resolved_node
+                    .as_deref()
+                    .map(vaapi_node_failure)
+                    .unwrap_or("failed to create hw device context");
+                warn!(code = created, "{error}, using software decode");
                 return Err(error);
             }
             if gpu_frames {
@@ -399,6 +451,7 @@ impl CodecContextExt for codec::decoder::decoder::Decoder {
 
             Ok(HwDevice {
                 device_type,
+                decoder: Some(self),
                 ctx: hw_device_ctx,
                 state,
                 downloads: AtomicUsize::new(0),
@@ -467,6 +520,7 @@ mod tests {
     fn test_device(device_type: AVHWDeviceType, format: AVPixelFormat) -> HwDevice {
         HwDevice {
             device_type,
+            decoder: None,
             ctx: null_mut(),
             state: Arc::new(HwCallbackState {
                 hw_format: format,
@@ -596,7 +650,7 @@ mod tests {
     #[test]
     fn decoder_without_vaapi_config_is_rejected() {
         ffmpeg::init().unwrap();
-        let mut decoder = opened_decoder_without_vaapi();
+        let decoder = opened_decoder_without_vaapi();
         match decoder.try_use_hw_device_with(
             AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
             Some("/dev/dri/renderD-cap-missing"),
@@ -610,7 +664,7 @@ mod tests {
     fn h264_missing_render_node_does_not_open() {
         ffmpeg::init().unwrap();
         let h264 = ffmpeg::codec::decoder::find(ffmpeg::codec::Id::H264).unwrap();
-        let mut decoder = ffmpeg::codec::Context::new_with_codec(h264)
+        let decoder = ffmpeg::codec::Context::new_with_codec(h264)
             .decoder()
             .open_as(h264)
             .unwrap()
@@ -684,14 +738,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn vaapi_access_denied_is_its_own_error() {
+    fn vaapi_permission_denied_comes_from_the_node_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("cap-vaapi-denied-{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        let previous = std::fs::metadata(&path).unwrap().permissions();
+        let mut denied = previous.clone();
+        denied.set_mode(0o000);
+        std::fs::set_permissions(&path, denied).unwrap();
         assert_eq!(
-            vaapi_open_error(-ffmpeg::error::EACCES),
+            vaapi_node_failure(path.to_str().unwrap()),
             "vaapi device permission denied"
         );
+        std::fs::set_permissions(&path, previous).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let missing =
+            std::env::temp_dir().join(format!("cap-vaapi-missing-{}", std::process::id()));
         assert_eq!(
-            vaapi_open_error(-ffmpeg::error::EINVAL),
+            vaapi_node_failure(missing.to_str().unwrap()),
             "failed to create hw device context"
         );
     }
@@ -733,6 +800,51 @@ mod tests {
             device.get_hwframe(&frame),
             Err("VAAPI 10-bit surface")
         ));
+    }
+
+    #[test]
+    fn failed_non_vaapi_download_is_a_transfer_error() {
+        let device = test_device(
+            AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
+            AVPixelFormat::AV_PIX_FMT_D3D11,
+        );
+        let mut frame = frame::Video::empty();
+        frame.set_format(ffmpeg::format::Pixel::D3D11);
+        assert!(matches!(
+            device.get_hwframe(&frame),
+            Err("hardware frame transfer failed")
+        ));
+        assert_eq!(device.downloads(), 0);
+    }
+
+    #[test]
+    fn device_drop_detaches_the_callback_before_the_context_is_freed() {
+        ffmpeg::init().unwrap();
+        let codec = ffmpeg::codec::decoder::find(ffmpeg::codec::Id::RAWVIDEO).unwrap();
+        let mut context = ffmpeg::codec::Context::new_with_codec(codec);
+        unsafe {
+            let raw = context.as_mut_ptr();
+            (*raw).width = 16;
+            (*raw).height = 16;
+            (*raw).pix_fmt = AVPixelFormat::AV_PIX_FMT_YUV420P;
+        }
+        let decoder = context.decoder().open_as(codec).unwrap().video().unwrap();
+        let state = Arc::new(HwCallbackState {
+            hw_format: AVPixelFormat::AV_PIX_FMT_VAAPI,
+            software_fallback: AtomicBool::new(false),
+        });
+        let mut owned = HwDevice {
+            device_type: AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            decoder: Some(decoder),
+            ctx: null_mut(),
+            state,
+            downloads: AtomicUsize::new(0),
+        };
+        unsafe {
+            install_get_format(owned.video_mut().as_mut_ptr(), &owned.state);
+            assert!((*owned.video().as_ptr()).get_format.is_some());
+        }
+        drop(owned);
     }
 
     #[test]
