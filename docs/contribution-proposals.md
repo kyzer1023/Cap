@@ -1,10 +1,10 @@
 # Cap contribution proposals
 
-This fork-only draft tracks candidate contributions. Each scan syncs the board branch to upstream main. Kyzer selects proposals for implementation separately. A proposal can be proposed, approved, in progress, in an upstream PR, merged, or dropped.
+This fork-only draft tracks candidate contributions. Each scan syncs the board branch to upstream main. Kyzer selects proposals for implementation separately. A proposal can be proposed, approved, in progress, in an upstream PR, or merged. Dropped, parked, and overlapping items were removed from this board on 2026-12-04.
 
 ## Status board
 
-Rank is the recommended order to start work. The ID is the original proposal number and stays fixed across scans. The ranking reflects user impact, recent upstream decisions, and what a reviewer can verify. [Upstream reviewed on November 23, 2026](https://github.com/CapSoftware/Cap/commit/c0f1c186f0f2edd7006b053c7245a42ac0ae6ac7). IDs 13 to 21 are from the 2026-12-03 scan of upstream main [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4). IDs 22 and 23 were added in the 2026-12-04 freshness check against upstream main [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289). Recommended start as of that check: ID 14 on Linux, then ID 16 or ID 17 for Windows/GPU. ID 13 and ID 15 are dropped from the recommended pick.
+Rank is the recommended order to start work. The ID is the original proposal number and stays fixed across scans. The ranking reflects user impact, recent upstream decisions, and what a reviewer can verify. [Upstream reviewed on November 23, 2026](https://github.com/CapSoftware/Cap/commit/c0f1c186f0f2edd7006b053c7245a42ac0ae6ac7). IDs 14 and 16 to 21 are from the 2026-12-03 scan of upstream main [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4). IDs 22 and 23 were added in the 2026-12-04 freshness check against upstream main [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289). Recommended start as of that check: ID 14 on Linux, then ID 16 or ID 17 for Windows/GPU. Active proposals are in progress with a cloud agent, and Astra reviews the work before any PR is filed.
 
 | Rank | ID | Proposal | Status | First verification |
 | --- | --- | --- | --- | --- |
@@ -14,23 +14,17 @@ Rank is the recommended order to start work. The ID is the original proposal num
 | 4 | 6 | Continue a Windows take after a native encoder failure | Done, now CONFLICTING with main. Upstream PR [#4490](https://github.com/CapSoftware/Cap/pull/4490) (`be8cd99e74`): PR-body Greptile 5/5, 2/2 bot threads replied, 73/73 non-Vercel CI green (780M 0.133 s switch gap). Still open; conflicts with main as of 2026-12-04 14:09 MYT |
 | 5 | 2 | Wayland clicks for automatic zoom | Done — Upstream PR [#4493](https://github.com/CapSoftware/Cap/pull/4493) (`7d4c668421`): PR-body Greptile 5/5 (`a33db88448`), all 3 bot threads replied, 71/71 non-Vercel CI green, mergeable (Sway 1.9 PASS: 8 clicks, auto-zoom 19.772..27.819 s) |
 | 6 | 1 | GPU texture encoding for default Windows Studio recording | Done, now CONFLICTING with main. Upstream PR [#4491](https://github.com/CapSoftware/Cap/pull/4491) (`84c28a4b91`): PR-body Greptile 5/5, 3/3 bot threads replied, 78/78 non-Vercel CI green on `headRefOid` (780M 1080p 2.64×, 4K 3.27×). Conflicts with main; merge of main into the branch is on hold pending Kyzer |
-| 7 | 10 | Skip redundant X11 cursor processing | Dropped by Kyzer (2026-11-24 03:13 MYT); no PR | Measure cached PNG copies and hashing. Test a cursor whose hotspot changes while its pixels stay identical. [X11 cursor cache](https://github.com/CapSoftware/Cap/blob/c0f1c186f0f2edd7006b053c7245a42ac0ae6ac7/crates/recording/src/cursor.rs#L1421) |
-| 8 | 7 | Handle a failed screen-frame copy on macOS | Dropped: no Mac hardware to validate | Reproduce a freeze after a copy failure on a Mac, including when the first frame fails. The current copier passes the original through and retries failed setup. [Upstream fix and review](https://github.com/CapSoftware/Cap/pull/4403) |
-| 9 | 8 | End Linux Audio Only cleanly after permanent system-audio loss | **MERGED**. Upstream PR [#4495](https://github.com/CapSoftware/Cap/pull/4495) merged 2026-11-27 08:03 MYT by `richiemcilroy` (merge commit [`c9fafab199`](https://github.com/CapSoftware/Cap/commit/c9fafab19900bd3560a5fed192d372bd3cfe5748), head `8ec3239455`; earlier kyzer head `9b21df3289` with named-monitor route fix and main merge `239e3c5ede`; all 3 real PipeWire takes passed on kyzer-X510UNR) |
-| 10 | 11 | Reuse Windows Media Foundation input samples | 780M bench 02:52 MYT at e0ca2f473: no win. Median-of-medians ProcessInput allocate 244 vs reuse 253 µs @1080p, 497 vs 518 µs @4K; all ranges overlap; 330 frames intact. Parked, no PR | Profile allocations on the texture path and verify that the encoder has released each sample before reuse. [Allocation site](https://github.com/CapSoftware/Cap/blob/c0f1c186f0f2edd7006b053c7245a42ac0ae6ac7/crates/enc-mediafoundation/src/video/h264.rs#L615) |
-| 11 | 5 | Change the Linux async camera converter | Dropped as written | Linux Studio uses the FFmpeg muxers for both camera paths. Reopen if a color fixture fails through a shipping path. [Camera-only recording](https://github.com/CapSoftware/Cap/blob/c0f1c186f0f2edd7006b053c7245a42ac0ae6ac7/crates/recording/src/studio_recording.rs#L3738) · [Camera track](https://github.com/CapSoftware/Cap/blob/c0f1c186f0f2edd7006b053c7245a42ac0ae6ac7/crates/recording/src/studio_recording.rs#L3963) |
-| 12 | 12 | Cross-GPU shader cache crash (found in ID9) | **MERGED** — Upstream PR [#4496](https://github.com/CapSoftware/Cap/pull/4496) merged 2026-11-24 08:23 MYT by `richiemcilroy` (merge commit [`d9adc10c5b`](https://github.com/CapSoftware/Cap/commit/d9adc10c5b796bf427be7f008d9f2bf399c9d9c9), head `531d6ad2e7`, PR-body Greptile 5/5, 68/68 non-Vercel CI green, all 3 dual-GPU runs passed on kyzer-X510UNR) |
-| 13 | 13 | Box-scale exact 4:3 Linux instant frames | Likely patched by [#3320](https://github.com/CapSoftware/Cap/pull/3320), verify X11 path before dropping. Dropped from the recommended pick. Freshness check 2026-12-04: Linux PipeWire instant already boxes exact 4:3 via `FrameScaler` `Kind::Area4to3` (`f6674abe9`), and `prepare_pipewire_frame` scales before encode. Open question: does the X11 instant path also get the box? The original scan said Linux instant `max_capture_size` is `None` | Measured bicubic baseline from the 2026-12-03 scan: 5.85 ms (1440p to 1080p), 6.93 ms (1600 to 1200), 8.61 ms (3440x1440). Estimated 1-2 ms after. Validate any remaining X11 gap on kyzer-X510UNR |
-| 14 | 14 | Box-downscale 3:2 and 5:4 in the H.264 converter | Still valid. Proposed, awaiting Kyzer pick. Top Linux pick as of the 2026-12-04 freshness check. `try_convert` is still exact-2x only, and `h264.rs:1006` is still BICUBIC. No PR in the last 6 weeks | Measured bicubic baseline: 7.06 ms and 8.21 ms at 150%, 5.92 ms at 125%. Estimated 2-3 ms after. Validate on kyzer-X510UNR |
-| 15 | 15 | Skip the second full-frame blit after NV12 conversion | Still valid. Overlaps open [#3248](https://github.com/CapSoftware/Cap/pull/3248) (not ours); do not duplicate unless #3248 is abandoned. Dropped from the recommended pick. #3248 (Addin) was last updated 2026-11-12 and deletes the same copy | Estimated (no GPU on the scan VMs): about 0.5 ms at 1080p and 2 ms at 4K, plus one fewer submit. Validate on DESKTOP-MQ99RT1 (780M) and kyzer-X510UNR (UHD 620) only if #3248 is abandoned |
-| 16 | 16 | Convert NV12 at preview size | Still valid. Proposed, awaiting Kyzer pick. A Windows/GPU pick, with ID 17, after ID 14 | Estimated: about 4x at 1440p and 9x at 4K for that stage, because a 4K recording is converted at full size then shrunk for Half preview. The preview picture changes slightly; needs a side-by-side still compare. [`yuv_converter.rs` ~1041](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/yuv_converter.rs) |
-| 17 | 17 | Overlap AMD screen readback with the previous encode | Still valid. Proposed, awaiting Kyzer pick. A Windows/GPU pick, with ID 16, after ID 14. Would be retired if [#3223](https://github.com/CapSoftware/Cap/pull/3223) merges. Related unmerged PRs: [#3586](https://github.com/CapSoftware/Cap/pull/3586), [#2940](https://github.com/CapSoftware/Cap/pull/2940), and [#2999](https://github.com/CapSoftware/Cap/pull/2999) | Estimated 1-3 ms hidden per frame at 1080p on the 780M, which is the path that machine takes today. Validate on DESKTOP-MQ99RT1 |
-| 18 | 18 | VAAPI hardware decode for Linux playback and export | Still valid. Proposed, awaiting Kyzer pick. [#3262](https://github.com/CapSoftware/Cap/pull/3262) is VAAPI encode, not decode | Measured software decode: 6.48 ms per frame at 4K. VAAPI itself was unmeasured (no GPU on the scan VM). Validate on kyzer-X510UNR (UHD 620). [`decoder/ffmpeg.rs` ~755](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/decoder/ffmpeg.rs) |
-| 19 | 19 | Stream the Windows camera preview into one texture | Still valid. Proposed, awaiting Kyzer pick. Related to [#3494](https://github.com/CapSoftware/Cap/pull/3494) (dovidmoishe, open), which skips swscale but does not stream into a single texture | Measured CPU `copy_rows`: 0.22 ms (224 µs) at 720p. Atlas upload cost unmeasured. Validate on DESKTOP-MQ99RT1. [`feeds.rs` ~1641 / 1691](https://github.com/CapSoftware/Cap/blob/bc96afeea4/apps/desktop-gpui/src/feeds.rs) |
-| 20 | 20 | Windows editor preview without CPU readback | Still valid. Proposed, awaiting Kyzer pick. Related to [#3585](https://github.com/CapSoftware/Cap/pull/3585) (AatmanAJ, open), which only pipelines the readback, and to [#4509](https://github.com/CapSoftware/Cap/pull/4509) (merged) | Estimated 1-3 ms stall saved. High effort (DXGI shared handle). Validate on DESKTOP-MQ99RT1 |
-| 21 | 21 | Stop forcing x264 `slow` for optimize-filesize export | Still valid. Proposed, awaiting Kyzer pick. Product tradeoff, low confidence | Measured: `slow` is 21.6 ms per frame vs 6.3 ms for `veryfast` (3.45x slower). Changing the preset trades away file size, so this is a product decision more than a perf fix |
-| 22 | 22 | Box exact 2x and 4:3 in Windows screen capture scale | Proposed, awaiting Kyzer pick. Added in the 2026-12-04 freshness check | Windows screen capture is still swscale bilinear after the blocking `as_buffer` (`crates/recording/src/sources/screen_capture/windows.rs` `scale_frame`). Box exact 2x and 4:3 the way Linux does. Validate on DESKTOP-MQ99RT1 |
-| 23 | 23 | Open PLAYBACK-FINDINGS.md items: fewer software decode threads and 120 Hz cadence | Proposed, awaiting Kyzer pick. Added in the 2026-12-04 freshness check | Open items are fewer software decode threads on Windows and Linux, and even frame cadence on 120 Hz. An earlier scan said upstream measured more threads as a seek regression, so any thread-count change needs a seek check |
+| 7 | 8 | End Linux Audio Only cleanly after permanent system-audio loss | **MERGED**. Upstream PR [#4495](https://github.com/CapSoftware/Cap/pull/4495) merged 2026-11-27 08:03 MYT by `richiemcilroy` (merge commit [`c9fafab199`](https://github.com/CapSoftware/Cap/commit/c9fafab19900bd3560a5fed192d372bd3cfe5748), head `8ec3239455`; earlier kyzer head `9b21df3289` with named-monitor route fix and main merge `239e3c5ede`; all 3 real PipeWire takes passed on kyzer-X510UNR) |
+| 8 | 12 | Cross-GPU shader cache crash (found in ID9) | **MERGED** — Upstream PR [#4496](https://github.com/CapSoftware/Cap/pull/4496) merged 2026-11-24 08:23 MYT by `richiemcilroy` (merge commit [`d9adc10c5b`](https://github.com/CapSoftware/Cap/commit/d9adc10c5b796bf427be7f008d9f2bf399c9d9c9), head `531d6ad2e7`, PR-body Greptile 5/5, 68/68 non-Vercel CI green, all 3 dual-GPU runs passed on kyzer-X510UNR) |
+| 9 | 14 | Box-downscale 3:2 and 5:4 in the H.264 converter | In progress (cloud agent), Astra review before PR. Top Linux pick as of the 2026-12-04 freshness check. `try_convert` is still exact-2x only, and `h264.rs:1006` is still BICUBIC. No PR in the last 6 weeks | Measured bicubic baseline: 7.06 ms and 8.21 ms at 150%, 5.92 ms at 125%. Estimated 2-3 ms after. Validate on kyzer-X510UNR |
+| 10 | 16 | Convert NV12 at preview size | In progress (cloud agent), Astra review before PR. A Windows/GPU pick, with ID 17, after ID 14 | Estimated: about 4x at 1440p and 9x at 4K for that stage, because a 4K recording is converted at full size then shrunk for Half preview. The preview picture changes slightly; needs a side-by-side still compare. [`yuv_converter.rs` ~1041](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/yuv_converter.rs) |
+| 11 | 17 | Overlap AMD screen readback with the previous encode | In progress (cloud agent), Astra review before PR. A Windows/GPU pick, with ID 16, after ID 14. Would be retired if [#3223](https://github.com/CapSoftware/Cap/pull/3223) merges. Related unmerged PRs: [#3586](https://github.com/CapSoftware/Cap/pull/3586), [#2940](https://github.com/CapSoftware/Cap/pull/2940), and [#2999](https://github.com/CapSoftware/Cap/pull/2999) | Estimated 1-3 ms hidden per frame at 1080p on the 780M, which is the path that machine takes today. Validate on DESKTOP-MQ99RT1 |
+| 12 | 18 | VAAPI hardware decode for Linux playback and export | In progress (cloud agent), Astra review before PR. [#3262](https://github.com/CapSoftware/Cap/pull/3262) is VAAPI encode, not decode | Measured software decode: 6.48 ms per frame at 4K. VAAPI itself was unmeasured (no GPU on the scan VM). Validate on kyzer-X510UNR (UHD 620). [`decoder/ffmpeg.rs` ~755](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/decoder/ffmpeg.rs) |
+| 13 | 19 | Stream the Windows camera preview into one texture | In progress (cloud agent), Astra review before PR. Related to [#3494](https://github.com/CapSoftware/Cap/pull/3494) (dovidmoishe, open), which skips swscale but does not stream into a single texture | Measured CPU `copy_rows`: 0.22 ms (224 µs) at 720p. Atlas upload cost unmeasured. Validate on DESKTOP-MQ99RT1. [`feeds.rs` ~1641 / 1691](https://github.com/CapSoftware/Cap/blob/bc96afeea4/apps/desktop-gpui/src/feeds.rs) |
+| 14 | 20 | Windows editor preview without CPU readback | In progress (cloud agent), Astra review before PR. Related to [#3585](https://github.com/CapSoftware/Cap/pull/3585) (AatmanAJ, open), which only pipelines the readback, and to [#4509](https://github.com/CapSoftware/Cap/pull/4509) (merged) | Estimated 1-3 ms stall saved. High effort (DXGI shared handle). Validate on DESKTOP-MQ99RT1 |
+| 15 | 21 | Stop forcing x264 `slow` for optimize-filesize export | In progress (cloud agent), Astra review before PR. Product tradeoff, low confidence | Measured: `slow` is 21.6 ms per frame vs 6.3 ms for `veryfast` (3.45x slower). Changing the preset trades away file size, so this is a product decision more than a perf fix |
+| 16 | 22 | Box exact 2x and 4:3 in Windows screen capture scale | In progress (cloud agent), Astra review before PR. Added in the 2026-12-04 freshness check | Windows screen capture is still swscale bilinear after the blocking `as_buffer` (`crates/recording/src/sources/screen_capture/windows.rs` `scale_frame`). Box exact 2x and 4:3 the way Linux does. Validate on DESKTOP-MQ99RT1 |
+| 17 | 23 | Open PLAYBACK-FINDINGS.md items: fewer software decode threads and 120 Hz cadence | In progress (cloud agent), Astra review before PR. Added in the 2026-12-04 freshness check | Open items are fewer software decode threads on Windows and Linux, and even frame cadence on 120 Hz. An earlier scan said upstream measured more threads as a seek regression, so any thread-count change needs a seek check |
 
 ## How to group the work
 
@@ -38,8 +32,8 @@ Rank is the recommended order to start work. The ID is the original proposal num
 - **One preview benchmark comparison (ID 9).** Use the same project, scenarios, and metrics on Windows and Linux. Report the adapter, playback frame rate, and frame latency at Half and Full. This can run alongside ID 3. Each platform can change its default once its hardware results support it. [#4392](https://github.com/CapSoftware/Cap/pull/4392)
 - **Three Windows PRs in sequence.** Land color correctness (ID 4), then native mid-take recovery (ID 6), then the default Studio GPU route (ID 1). A color chart, an injected encoder failure, and cross-vendor capture runs give each PR its own acceptance test. [Upstream review](https://github.com/CapSoftware/Cap/pull/2940)
 - **Two Linux buffer PRs in sequence.** Land PipeWire buffer lifetime and shutdown first. Rebase the frame pool afterward and keep it for X11 and the owned-copy fallback. [#3317](https://github.com/CapSoftware/Cap/pull/3317) → [#3145](https://github.com/CapSoftware/Cap/pull/3145)
-- **Top Linux pick (ID 14).** Box-downscale 3:2 and 5:4 in the H.264 converter, validated on kyzer-X510UNR. As of the 2026-12-04 freshness check, `try_convert` is still exact-2x only and `h264.rs:1006` is still BICUBIC. ID 13 is dropped from the recommended pick pending an X11 check of [#3320](https://github.com/CapSoftware/Cap/pull/3320).
-- **First Windows/GPU pick (ID 16 or ID 17).** Convert NV12 at preview size (ID 16), or overlap AMD screen readback with the previous encode (ID 17). ID 17 would be retired if [#3223](https://github.com/CapSoftware/Cap/pull/3223) merges. ID 15 is dropped from the recommended pick because it overlaps open [#3248](https://github.com/CapSoftware/Cap/pull/3248) (not ours); do not duplicate unless #3248 is abandoned.
+- **Top Linux pick (ID 14).** Box-downscale 3:2 and 5:4 in the H.264 converter, validated on kyzer-X510UNR. As of the 2026-12-04 freshness check, `try_convert` is still exact-2x only and `h264.rs:1006` is still BICUBIC. In progress (cloud agent), Astra review before PR.
+- **First Windows/GPU pick (ID 16 or ID 17).** Convert NV12 at preview size (ID 16), or overlap AMD screen readback with the previous encode (ID 17). ID 17 would be retired if [#3223](https://github.com/CapSoftware/Cap/pull/3223) merges. In progress (cloud agent), Astra review before PR.
 
 ## Local verification plan
 
@@ -47,14 +41,14 @@ Each step below needs Kyzer's approval first. Run on Kyzer's Linux PC kyzer-X510
 
 - **ID 2.** A real Wayland take, checking clicks.json, auto-zoom segments and crop alignment. Runs in the "Sway (Cap Wayland test)" session (sway 1.9 with `--unsupported-gpu`, xdg-desktop-portal-wlr 0.7.1). XFCE on X11 stays the default.
 - **ID 8.** Remove the system-audio monitor during an Audio Only take, plus a temporary disconnect and a take with the mic on.
-- **ID 10.** A real X11 take with changing cursor shapes.
 - **ID 9.** Half vs Full with the editor latency benchmark on Intel UHD 620 and on the MX150 through PRIME offload.
 - **ID 3.** Optional untagged export sanity check.
 - **ID 4.** Validated on the Windows Radeon 780M only. NVIDIA and Intel Windows encoders have no hardware and are flagged as unverified in the PR.
 
 ## Scan history
 
-- **2026-12-04 ~14:25 MYT**: Freshness check by cloud agent bc-9665cda7 against upstream main [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289) (15 web-only commits past [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4); none touch the cited files). ID 13 is likely patched by [#3320](https://github.com/CapSoftware/Cap/pull/3320) (verify the X11 path before dropping). ID 14 is still valid and is now the top Linux pick. ID 15 is still valid but overlaps open [#3248](https://github.com/CapSoftware/Cap/pull/3248) (Addin, last updated 2026-11-12); do not duplicate unless #3248 is abandoned. IDs 16 to 21 are still valid, with related-PR notes added. IDs 22 and 23 added as Proposed, awaiting Kyzer pick. New recommended order: ID 14 on Linux, then ID 16 or ID 17 for Windows/GPU.
+- **2026-12-04 14:41 MYT**: IDs 5, 7, 10, 11, 13, and 15 and other dropped items removed from the board. Active proposals IDs 14 and 16 to 23 marked In progress (cloud agent), Astra review before PR.
+- **2026-12-04 ~14:25 MYT**: Freshness check by cloud agent bc-9665cda7 against upstream main [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289) (15 web-only commits past [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4); none touch the cited files). ID 13 is likely patched by [#3320](https://github.com/CapSoftware/Cap/pull/3320) (verify the X11 path before dropping). ID 14 is still valid and is now the top Linux pick. ID 15 is still valid but overlaps open [#3248](https://github.com/CapSoftware/Cap/pull/3248) (Addin, last updated 2026-11-12); do not duplicate unless #3248 is abandoned. IDs 16 to 21 are still valid, with related-PR notes added. IDs 22 and 23 added as In progress (cloud agent), Astra review before PR. New recommended order: ID 14 on Linux, then ID 16 or ID 17 for Windows/GPU.
 - **2026-12-04 14:09 MYT**: Board updated with the 2026-12-03 scan (IDs 13-21, Proposed, awaiting Kyzer pick). Status refresh of every board PR: **#4495 MERGED** 2026-11-27 08:03 MYT by `richiemcilroy` (merge commit [`c9fafab199`](https://github.com/CapSoftware/Cap/commit/c9fafab19900bd3560a5fed192d372bd3cfe5748), head `8ec3239455`). #4484, #4490, and #4491 now CONFLICTING with main; #4491 main-into-branch merge is on hold pending Kyzer. #4481, #4488, and #4493 remain open and mergeable. Heads unchanged for the still-open PRs.
 - **2026-12-03 ~03:20 to 03:51 MYT**: Performance scan of upstream main [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4). Cursor cloud agents [bc-18851618](https://cursor.com/agents/bc-18851618-7a31-5696-94cf-2620856c8877) (shared/Linux) and [bc-ca50db03](https://cursor.com/agents/bc-ca50db03-785c-578d-97e9-9055734853d5) (Windows/GPU). Proposals only; no implementation, push, or PR. No GPU on the VMs, so GPU times are estimates. Only IDs 13 and 14 have measured scale/encode baselines; nine candidates added. Recommended start: IDs 13 and 14 together on Linux, ID 15 first for Windows/GPU.
 - 2026-11-25 18:55 MYT: #4495 went CONFLICTING (494 behind main). Merged upstream `807cb37054` into the branch (`239e3c5ede`, kyzer1023, no rebase or force-push); Greptile 4/5 on the merge (named monitor never built `PulseInputRoute`) fixed in `9b21df3289`; PR-body Greptile 5/5, 76/76 non-Vercel CI green, mergeable.
@@ -257,20 +251,6 @@ In windows 0.60 those constants are `0_255 = 2` and `16_235 = 1`. The SDK layout
 
 _Source: Windows/GPU scan._
 
-### 5. Route the Linux camera converter through `convert_or_scale` and set BT.709
-
-**Builds on:** [#4471](https://github.com/CapSoftware/Cap/pull/4471), [#4329](https://github.com/CapSoftware/Cap/pull/4329), merged AVX2 RGBA→NV12 ([#3287](https://github.com/CapSoftware/Cap/pull/3287)).
-
-Linux camera encode never takes the BT.709 path the encoders and the new GIF use. `AsyncCamera` builds the H.264 encoder with `with_external_conversion()` and hands every frame to `cap-frame-converter`, whose swscale context is created with default coefficients and no call to `use_bt709_for_rgb_input` (`crates/recording/src/output_pipeline/async_camera.rs` 69–94, `crates/frame-converter/src/swscale.rs` 41–57). That is the Linux camera track: D3D11 and VideoToolbox are absent, so this pool is the conversion. It also skips the AVX2 RGBA→NV12 path inside `convert_or_scale`.
-
-Route the pool through `cap_enc_ffmpeg::convert_or_scale`, and set BT.709 on the swscale fallback the same way `H264Encoder` does. Check it with a limited-range red patch through `AsyncConverterPool` into the colour assertion already in `crates/enc-ffmpeg/src/video/h264.rs`, plus `cargo test -p cap-frame-converter`. Risk: the pool’s output must stay limited-range BT.709 or the tagged stream and the pictures diverge. This extends proposal 2 and [#4471](https://github.com/CapSoftware/Cap/pull/4471). No overlap with the six open PRs.
-
-**Platform.** Linux (camera track).
-
-**Overlap.** None of the six open kyzer1023 PRs.
-
-_Source: shared/Linux scan follow-up._
-
 ### 6. Keep recording when Media Foundation dies mid-take
 
 **Fits.** [#4358](https://github.com/CapSoftware/Cap/pull/4358) replaces a dead VideoToolbox encoder with libx264 and keeps the take. The Windows fragmented FFmpeg path already emits `EncoderRebuilt`. The native MF loop does not.
@@ -288,26 +268,6 @@ _Source: shared/Linux scan follow-up._
 **Overlap.** None of the six open PRs rebuild the MF encoder. [#3223](https://github.com/CapSoftware/Cap/pull/3223) changes how AMD stops the MFT (drain instead of flush) and should land first so this fallback does not throw away that tail.
 
 **Local validation.** Yes, on DESKTOP-MQ99RT1, if the replacement encoder is AMF. A forced `EncoderUnhealthy` against libx264 can be tested on any Windows machine.
-
-_Source: Windows/GPU scan._
-
-### 7. Never give ScreenCaptureKit its own surface back
-
-**Fits.** [#4403](https://github.com/CapSoftware/Cap/pull/4403) copies each screen frame into a pool this process owns, because AVAssetWriter holds frames and ScreenCaptureKit delivers nothing once its few surfaces are all retained. The failure path of that copy puts the capture surface back into the writer.
-
-**Code.** `FrameCopier::copy` uses the scaler’s sample, and otherwise returns the original (`crates/recording/src/output_pipeline/macos.rs`). `FrameScaler::scale_frame` returns `None` when `pool.pixel_buf()` or the transfer fails (`crates/recording/src/sources/screen_capture/macos.rs`). The pool’s minimum is 4 (`FRAME_COPY_POOL_MIN_BUFFERS`), and the pixel format is `420v`. The writer lag that motivated the fix was described as up to a second.
-
-**Change.** If the copy fails, repeat the last owned copy or drop the frame. Do not append the ScreenCaptureKit buffer. Count those failures next to the existing “Could not set up the screen frame copy” warning.
-
-**Value.** Removes the remaining way the freeze returns. It is the tail of a bug that already shipped, so the win is the stalls that come back under pool pressure, not a steady-state speedup. Verify with the studio camera recording from [#4403](https://github.com/CapSoftware/Cap/pull/4403): hold the writer (or force `pixel_buf()` to fail), confirm the capture surface’s retain count drops, and confirm new frames still arrive. The zero-copy VideoToolbox log line in `crates/verify/tests/crash.rs` (“Selected hardware H264 encoder with zero-copy VideoToolbox input”) should still appear, because the copier target is already `420v`.
-
-**Platform.** macOS.
-
-**Risk.** A repeated frame during a real pool failure. That is the same trade the Windows pacer already makes with `last_texture`.
-
-**Overlap.** None.
-
-**Local validation.** No AMD machine. Needs a Mac.
 
 _Source: Windows/GPU scan._
 
@@ -388,75 +348,15 @@ Run it twice, with `editorPreviewQuality` set to `half` and `full`, on a hardwar
 
 **Risk.** Defaulting Full before the bench, or on llvmpipe, fights the comment in `display_enhancement` that a software adapter already costs too much (`crates/rendering/src/lib.rs` 3957–3960). The settings migration must keep treating an untouched stored `half` as “not a choice,” which `from_general` already does.
 
-### 10. Give the X11 cursor the same cheap shape check macOS just got
-
-**Builds on:** [#4452](https://github.com/CapSoftware/Cap/pull/4452), [#4267](https://github.com/CapSoftware/Cap/pull/4267).
-
-**Why it fits.** [#4452](https://github.com/CapSoftware/Cap/pull/4452) slows still-pointer shape checks after two seconds, and that interval is shared. The fast path that skips the image encode is macOS-only. On every other platform `sample_cursor` ignores the fingerprint and always reads the image (`cursor.rs` 1166–1171). On X11 that read is an `xfixes_get_cursor_image` round trip, and a matching bitmap still clones the cached PNG (`cursor.rs` 1421–1427) so the caller can hash it. `shape` is hard-coded `None` (`cursor.rs` 1391–1398), so the editor’s macOS bitmap matcher (`recorded_image_shape` in `crates/rendering/src/layers/cursor.rs`) never classifies a Linux cursor.
-
-**Change.** Fingerprint the XFixes bitmap (width, height, hotspot, and a hash of the pixels) before encoding PNG, and return `CursorSample::Unchanged` when it matches, the way `macos_cursor_fingerprint` does. Keep PNG encoding for a bitmap that is actually new.
-
-**Value.** Small next to proposal 1. It completes the Linux half of a perf change that just merged, and it stops a PNG clone plus a SHA-256 on every moving-pointer tick. I did not time it. The macOS comment in that file puts the window-server query around 0.2 ms; the X11 round trip is the same kind of cost, paid on every move tick today.
-
-**Verify.** Extend `a_resting_pointer_slows_its_shape_checks_after_settling` with an X11-cursor test that two identical `GetCursorImage` replies produce one PNG encode, using the existing `x11_cursor_tests` module. A moving-pointer microbench can wrap `X11CursorSource::cursor_data` over a cached reply and print encode counts.
-
-**Platform.** Linux (X11). Wayland does not reach this function until proposal 1 lands.
-
-**Risk.** A fingerprint that ignores the hotspot would miss a theme that only moves the hot spot. Include it in the key.
-
-_Source: shared/Linux scan._
-
-### 11. Reuse the Media Foundation input sample
-
-**Fits.** Small, and it sits on the encoder path proposals 1–3 make the default. Per-frame COM allocation is on the list of things that show up once the readback is gone.
-
-**Code.** Every `METransformNeedInput` calls `MFCreateDXGISurfaceBuffer` and `MFCreateSample` against the same processor output texture (`crates/enc-mediafoundation/src/video/h264.rs`, inside `run`). [#3279](https://github.com/CapSoftware/Cap/pull/3279) recycled the playback readback buffers. The encode input sample was not part of that.
-
-**Change.** Cache one sample and one DXGI surface buffer for the current output texture. Call `SetSampleTime` each frame. Recreate them when the texture identity changes.
-
-**Value.** Tens to a few hundred microseconds per frame, not the millisecond readback. Worth doing after proposal 1, not instead of it. Time it with the same 300-frame release harness as proposal 1, texture path only, before and after, median and p95 of the `ProcessInput` section.
-
-**Platform.** Windows, any GPU that uses `H264Encoder::run`.
-
-**Risk.** A transform that retains the sample. If the next `ProcessInput` returns `MF_E_NOTACCEPTING` or the sample is still busy, allocate a second one and keep two, matching the playback pool’s depth.
-
-**Overlap.** [#3134](https://github.com/CapSoftware/Cap/pull/3134) reuses the camera upload texture and the media buffer before this encoder. The sample created here is downstream of that. [#3223](https://github.com/CapSoftware/Cap/pull/3223) does not cache the sample. No overlap with the Linux or CLI PRs.
-
-**Local validation.** Yes, on DESKTOP-MQ99RT1, because the AMD MFT is the one that has already shown different input lifetime (it holds queued samples across stop, which is why [#3223](https://github.com/CapSoftware/Cap/pull/3223) drains).
-
-_Source: Windows/GPU scan._
-
 ## 2026-12-03 scan notes by proposal ID
 
-These are the findings from the 2026-12-03 performance scan of [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4). Agents [bc-18851618](https://cursor.com/agents/bc-18851618-7a31-5696-94cf-2620856c8877) (shared/Linux) and [bc-ca50db03](https://cursor.com/agents/bc-ca50db03-785c-578d-97e9-9055734853d5) (Windows/GPU). No GPU on the VMs. Status and related-PR notes were refreshed in the 2026-12-04 freshness check against [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289) (agent bc-9665cda7). IDs 22 and 23 were added in that check.
-
-### 13. Box-scale exact 4:3 Linux instant frames
-
-**Fits.** Instant mode on Linux still scales with the slow bicubic filter even when the size ratio is exactly 4:3. A fast AVX2 4:3 box filter already exists in the tree.
-
-**Code.** [`crates/enc-ffmpeg/src/video/h264.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/enc-ffmpeg/src/video/h264.rs) around 1005, [`crates/enc-ffmpeg/src/video/rgb_to_yuv.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/enc-ffmpeg/src/video/rgb_to_yuv.rs) `try_convert` around 291, [`crates/recording/src/sources/screen_capture/linux/frame_scaler.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/recording/src/sources/screen_capture/linux/frame_scaler.rs) around 34.
-
-**Change.** Route exact 4:3 instant-frame scales through the existing AVX2 box filter instead of bicubic.
-
-**Value.** Highest confidence in this scan, and the only item with a measured baseline that already exceeds the encode itself. Measured bicubic cost: 5.85 ms for 1440p to 1080p, 6.93 ms for 1600 to 1200, and 8.61 ms for 3440x1440, against a 2.43 ms x264 encode. Estimated after: about 1-2 ms.
-
-**Platform.** Linux Instant. Validate on kyzer-X510UNR.
-
-**Risk.** Scaling quality versus bicubic. Needs a still compare at 1440p to 1080p and at 3440x1440.
-
-**Overlap.** [#3320](https://github.com/CapSoftware/Cap/pull/3320) already added Linux box-downscale for Instant, including `FrameScaler` `Kind::Area4to3` (`f6674abe9`).
-
-**Local validation.** Yes, on kyzer-X510UNR, but only if the X11 instant path still misses the box.
-
-**Freshness (2026-12-04).** Likely already covered by [#3320](https://github.com/CapSoftware/Cap/pull/3320). The Linux PipeWire instant path already boxes exact 4:3 via `FrameScaler` `Kind::Area4to3` (`f6674abe9`), and `prepare_pipewire_frame` scales before encode. One question is still open: does the X11 instant path also get the box? The original scan said Linux instant `max_capture_size` is `None`. Status: likely patched by #3320, verify X11 path before dropping. Dropped from the recommended pick.
-
-_Source: shared/Linux scan._
+These are the findings from the 2026-12-03 performance scan of [`bc96afeea4`](https://github.com/CapSoftware/Cap/commit/bc96afeea4). Agents [bc-18851618](https://cursor.com/agents/bc-18851618-7a31-5696-94cf-2620856c8877) (shared/Linux) and [bc-ca50db03](https://cursor.com/agents/bc-ca50db03-785c-578d-97e9-9055734853d5) (Windows/GPU). No GPU on the VMs. Status and related-PR notes were refreshed in the 2026-12-04 freshness check against [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289) (agent bc-9665cda7). IDs 22 and 23 were added in that check. Active items below are in progress with a cloud agent, and Astra reviews the work before any PR is filed.
 
 ### 14. Box-downscale 3:2 and 5:4 in the H.264 converter
 
-**Fits.** Same converter path as ID 13, for 150% and 125% display scaling, which are common laptop scale factors.
+**Fits.** The H.264 converter path, for 150% and 125% display scaling, which are common laptop scale factors.
 
-**Code.** Same files as ID 13: the H.264 converter and `rgb_to_yuv.rs` / `frame_scaler.rs` scale path.
+**Code.** The H.264 converter and `rgb_to_yuv.rs` / `frame_scaler.rs` scale path.
 
 **Change.** Add fast box-downscale support for 3:2 and 5:4, next to the existing 4:3 AVX2 filter.
 
@@ -464,37 +364,15 @@ _Source: shared/Linux scan._
 
 **Platform.** Linux, 150% and 125% display scaling. Validate on kyzer-X510UNR.
 
-**Risk.** Same quality tradeoff as ID 13. Needs still compares at both scale factors.
+**Risk.** Scaling quality versus bicubic. Needs still compares at both scale factors.
 
-**Overlap.** Same as ID 13 versus [#3320](https://github.com/CapSoftware/Cap/pull/3320). This extends the ratio set, it does not redo that PR.
+**Overlap.** This extends the ratio set beyond [#3320](https://github.com/CapSoftware/Cap/pull/3320), it does not redo that PR.
 
 **Local validation.** Yes, on kyzer-X510UNR.
 
 **Freshness (2026-12-04).** Still valid. `try_convert` is still exact-2x only, and `h264.rs:1006` is still BICUBIC. No PR in the last 6 weeks. This is now the top Linux pick.
 
 _Source: shared/Linux scan._
-
-### 15. Skip the second full-frame blit after NV12 conversion
-
-**Fits.** Each playback frame is copied one extra time on the GPU after NV12 conversion. This was the first Windows/GPU pick from the 2026-12-03 scan, but it is dropped from the recommended pick after the freshness check.
-
-**Code.** [`crates/rendering/src/layers/display.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/layers/display.rs) around 1106 and 518, [`crates/rendering/src/yuv_converter.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/yuv_converter.rs) around 1030 and 1044.
-
-**Change.** Sample the NV12 converter output directly instead of blitting it into a second full-frame texture.
-
-**Value.** Estimated (no GPU on the scan VMs): about 0.5 ms at 1080p and 2 ms at 4K, plus one fewer submit.
-
-**Platform.** Windows and Linux editor playback. Validate on DESKTOP-MQ99RT1 (780M) and kyzer-X510UNR (UHD 620).
-
-**Risk.** Preview correctness if a later pass still expects the second texture. Needs a side-by-side preview check at 1080p and 4K.
-
-**Overlap.** Open upstream [#3248](https://github.com/CapSoftware/Cap/pull/3248) (Addin, last updated 2026-11-12) deletes the same copy. Independent of ID 16, but both touch `yuv_converter.rs`.
-
-**Local validation.** Yes, on the 780M and the UHD 620, but only if #3248 is abandoned.
-
-**Freshness (2026-12-04).** Still valid, but do not duplicate unless [#3248](https://github.com/CapSoftware/Cap/pull/3248) is abandoned. Dropped from the recommended pick. Status: overlaps open #3248 (not ours).
-
-_Source: Windows/GPU scan._
 
 ### 16. Convert NV12 at preview size
 
@@ -510,7 +388,7 @@ _Source: Windows/GPU scan._
 
 **Risk.** Picture change in the preview. Do not ship without a visual compare at Half and Full, 1440p and 4K.
 
-**Overlap.** Touches the same converter as ID 15. No overlap with the open board PRs.
+**Overlap.** No overlap with the open board PRs.
 
 **Local validation.** Yes, on the 780M and the UHD 620, with still compares.
 
@@ -586,7 +464,7 @@ _Source: Windows/GPU scan._
 
 ### 20. Windows editor preview without CPU readback
 
-**Fits.** The Windows editor preview still reads frames back to the CPU. Avoiding that stall is a larger change than ID 15.
+**Fits.** The Windows editor preview still reads frames back to the CPU. Avoiding that stall is a larger present-path change.
 
 **Code.** [`crates/rendering/src/frame_pipeline.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/crates/rendering/src/frame_pipeline.rs) around 1782, [`apps/desktop-gpui/src/editor_window.rs`](https://github.com/CapSoftware/Cap/blob/bc96afeea4/apps/desktop-gpui/src/editor_window.rs) around 717.
 
@@ -598,7 +476,7 @@ _Source: Windows/GPU scan._
 
 **Risk.** Shared-handle lifetime, adapter mismatch, and preview correctness when the editor and the renderer disagree on the texture.
 
-**Overlap.** Related in spirit to ID 15 and ID 16, but a larger present-path change. Related to [#3585](https://github.com/CapSoftware/Cap/pull/3585) (AatmanAJ, open), which only pipelines the readback, and to [#4509](https://github.com/CapSoftware/Cap/pull/4509) (merged).
+**Overlap.** Related in spirit to ID 16, but a larger present-path change. Related to [#3585](https://github.com/CapSoftware/Cap/pull/3585) (AatmanAJ, open), which only pipelines the readback, and to [#4509](https://github.com/CapSoftware/Cap/pull/4509) (merged).
 
 **Local validation.** Yes, on DESKTOP-MQ99RT1.
 
@@ -640,11 +518,11 @@ _Source: shared/Linux scan._
 
 **Risk.** Scaling quality versus bilinear. Needs a still compare at exact 2x and 4:3.
 
-**Overlap.** Related in spirit to ID 13 and ID 14, and to [#3320](https://github.com/CapSoftware/Cap/pull/3320), but this is the Windows `scale_frame` path.
+**Overlap.** Related in spirit to ID 14 and to [#3320](https://github.com/CapSoftware/Cap/pull/3320), but this is the Windows `scale_frame` path.
 
 **Local validation.** Yes, on DESKTOP-MQ99RT1.
 
-**Freshness (2026-12-04).** New candidate from the freshness check against [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289). Proposed, awaiting Kyzer pick.
+**Freshness (2026-12-04).** New candidate from the freshness check against [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289). In progress (cloud agent), Astra review before PR.
 
 _Source: 2026-12-04 freshness check (bc-9665cda7)._
 
@@ -664,7 +542,7 @@ _Source: 2026-12-04 freshness check (bc-9665cda7)._
 
 **Local validation.** Yes, on both machines, including a seek test.
 
-**Freshness (2026-12-04).** New candidate from the freshness check against [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289). Proposed, awaiting Kyzer pick.
+**Freshness (2026-12-04).** New candidate from the freshness check against [`a91ab1c289`](https://github.com/CapSoftware/Cap/commit/a91ab1c289). In progress (cloud agent), Astra review before PR.
 
 _Source: 2026-12-04 freshness check (bc-9665cda7)._
 
