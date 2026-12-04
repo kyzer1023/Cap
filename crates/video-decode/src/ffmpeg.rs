@@ -238,8 +238,17 @@ fn parameter_extradata(parameters: &ffmpeg::ffi::AVCodecParameters) -> &[u8] {
 }
 
 /// `bitDepthLumaMinus8` in an `hvcC` record, the byte after `chromaFormat`.
+/// The field is three bits. The codec range is `0..=6`; a larger value is
+/// not a depth.
 fn hevc_bit_depth(record: &[u8]) -> Option<u8> {
-    (record.len() > 17 && record[0] == 1).then(|| 8 + (record[17] & 0b111))
+    if record.len() <= 17 || record[0] != 1 {
+        return None;
+    }
+    let minus8 = record[17] & 0b111;
+    if minus8 > 6 {
+        return None;
+    }
+    Some(8 + minus8)
 }
 
 /// `bit_depth_luma_minus8` from the first SPS. Profiles below High are 8-bit.
@@ -261,7 +270,15 @@ fn avc_bit_depth(record: &[u8]) -> Option<u8> {
     if chroma == 3 {
         bits.read_bit()?;
     }
-    Some(8 + u8::try_from(bits.exp_golomb()?).ok()?)
+    // `bit_depth_luma_minus8` is `0..=6`. A malformed SPS can ue-code 248..=255,
+    // and adding 8 to that byte overflows.
+    let Ok(minus8) = u8::try_from(bits.exp_golomb()?) else {
+        return None;
+    };
+    if minus8 > 6 {
+        return None;
+    }
+    Some(8 + minus8)
 }
 
 /// `chromaFormat` in an `hvcC` record (ISO/IEC 14496-15 8.3.3.1).
@@ -379,9 +396,9 @@ pub struct FFmpegDecoder {
     opened: OpenedDecoder,
     stream_index: usize,
     start_time: i64,
-    /// Pictures already pulled from the decoder. The next [`Self::frames`]
-    /// yields these before it receives again.
-    primed: VecDeque<avframe::Video>,
+    /// Pictures and hard errors already pulled from the decoder, in order.
+    /// The next [`Self::frames`] yields these before it receives again.
+    primed: VecDeque<Primed>,
     /// Packets the demuxer already produced that the decoder has not accepted.
     replay: VecDeque<(usize, ffmpeg::Packet)>,
 }
@@ -534,16 +551,24 @@ enum ProbeAction {
     ReopenSoftware,
 }
 
-/// `stop` is demuxer EOF or a decode error other than `EAGAIN`. A send or
-/// receive that only needs another packet is not a choice yet.
+/// `stop` is demuxer EOF or a hard decode error. `EAGAIN` is not a choice.
+/// Stopping before `get_format` reopens threaded software. The unthreaded
+/// hardware context must not become the decoder for the rest of the file.
 fn probe_action(format_chosen: bool, software: bool, stop: bool) -> ProbeAction {
     if !format_chosen && !stop {
         ProbeAction::FeedAnother
-    } else if format_chosen && software {
-        ProbeAction::ReopenSoftware
-    } else {
+    } else if format_chosen && !software {
         ProbeAction::KeepHardware
+    } else {
+        ProbeAction::ReopenSoftware
     }
+}
+
+const MAX_PROBE_PACKETS: usize = 64;
+const MAX_PROBE_BYTES: usize = 32 * 1024 * 1024;
+
+fn probe_retention_full(packets: usize, bytes: usize) -> bool {
+    packets >= MAX_PROBE_PACKETS || bytes >= MAX_PROBE_BYTES
 }
 
 fn is_eagain(error: &ffmpeg::Error) -> bool {
@@ -551,8 +576,25 @@ fn is_eagain(error: &ffmpeg::Error) -> bool {
 }
 
 enum Feed {
-    Accepted,
-    Stopped,
+    /// The decoder accepted the packet. `output_error` means a later receive
+    /// failed and that error is already queued after any pictures it produced.
+    Accepted { output_error: bool },
+    /// Send returned `EAGAIN` and the packet is still unsent.
+    Pending,
+    /// Send failed for a reason other than `EAGAIN`. The packet must not be
+    /// submitted to this decoder again. The error is queued.
+    Rejected,
+}
+
+enum Primed {
+    Frame(avframe::Video),
+    Error(ffmpeg::Error),
+}
+
+enum Pull {
+    Frame,
+    Again,
+    Error,
 }
 
 trait PacketSink {
@@ -580,59 +622,86 @@ impl PacketSink for avcodec::decoder::Video {
     }
 }
 
-fn feed_packet(
-    sink: &mut impl PacketSink,
-    packet: &ffmpeg::Packet,
-    primed: &mut VecDeque<avframe::Video>,
-) -> Feed {
-    loop {
-        match sink.sink_send(packet) {
-            Ok(()) => loop {
-                let mut frame = avframe::Video::empty();
-                match sink.sink_receive(&mut frame) {
-                    Ok(()) => primed.push_back(frame),
-                    Err(_) => return Feed::Accepted,
-                }
-            },
-            Err(error) if is_eagain(&error) => {
-                let mut frame = avframe::Video::empty();
-                match sink.sink_receive(&mut frame) {
-                    Ok(()) => primed.push_back(frame),
-                    Err(_) => return Feed::Stopped,
-                }
-            }
-            Err(_) => return Feed::Stopped,
+fn pull_output(sink: &mut impl PacketSink, primed: &mut VecDeque<Primed>) -> Pull {
+    let mut frame = avframe::Video::empty();
+    match sink.sink_receive(&mut frame) {
+        Ok(()) => {
+            primed.push_back(Primed::Frame(frame));
+            Pull::Frame
+        }
+        Err(error) if is_eagain(&error) || matches!(error, ffmpeg::Error::Eof) => Pull::Again,
+        Err(error) => {
+            primed.push_back(Primed::Error(error));
+            Pull::Error
         }
     }
 }
 
-struct Negotiation {
-    action: ProbeAction,
-    sent: Vec<(usize, ffmpeg::Packet)>,
-    unsent: Vec<(usize, ffmpeg::Packet)>,
-    primed: VecDeque<avframe::Video>,
+fn feed_packet(
+    sink: &mut impl PacketSink,
+    packet: &ffmpeg::Packet,
+    primed: &mut VecDeque<Primed>,
+) -> Feed {
+    loop {
+        match sink.sink_send(packet) {
+            Ok(()) => loop {
+                match pull_output(sink, primed) {
+                    Pull::Frame => {}
+                    Pull::Again => {
+                        return Feed::Accepted {
+                            output_error: false,
+                        };
+                    }
+                    Pull::Error => return Feed::Accepted { output_error: true },
+                }
+            },
+            Err(error) if is_eagain(&error) => match pull_output(sink, primed) {
+                Pull::Frame => {}
+                Pull::Again | Pull::Error => return Feed::Pending,
+            },
+            Err(error) => {
+                primed.push_back(Primed::Error(error));
+                return Feed::Rejected;
+            }
+        }
+    }
 }
 
-/// Feeds packets until `get_format` chooses a pixel format, the demuxer ends,
-/// or decoding returns an error other than `EAGAIN`.
+enum ProbePacket {
+    /// Accepted, or rejected, by this decoder. Only a new decoder replays it.
+    Replay(ffmpeg::Packet),
+    /// `EAGAIN`. This decoder may try once more. A new decoder replays it too.
+    Retry(ffmpeg::Packet),
+}
+
+struct Negotiation {
+    action: ProbeAction,
+    held: Vec<ProbePacket>,
+    primed: VecDeque<Primed>,
+}
+
+/// Feeds video packets until `get_format` chooses a pixel format, the demuxer
+/// ends, decoding returns an error other than `EAGAIN`, or the retained video
+/// prefix reaches 64 packets or 32 MiB. Packets from other streams are dropped.
 ///
-/// The demuxer is left where the read stopped. Seeking back to timestamp zero
-/// fails for a non-seekable input and drops pictures that start before zero.
-/// A hardware choice keeps this decoder, which already holds every accepted
-/// packet. A software choice replays the retained copies into a new decoder.
+/// The demuxer stays where the read stopped. A hardware choice keeps this
+/// decoder. Anything else replays the retained video prefix into a threaded
+/// software decoder and continues from the current demux position.
 fn negotiate(
     device: &mut HwDevice,
     input: &mut DecoderInput,
     stream_index: usize,
 ) -> Result<Negotiation, String> {
-    let mut sent = Vec::new();
-    let mut unsent = Vec::new();
+    let mut held = Vec::new();
     let mut primed = VecDeque::new();
+    let mut retained_bytes = 0usize;
     let mut stop = false;
+    let mut bounded = false;
     let mut packets = input.packets();
     loop {
-        if probe_action(device.format_chosen(), device.is_software_fallback(), stop)
-            != ProbeAction::FeedAnother
+        if bounded
+            || probe_action(device.format_chosen(), device.is_software_fallback(), stop)
+                != ProbeAction::FeedAnother
         {
             break;
         }
@@ -642,23 +711,38 @@ fn negotiate(
         };
         let (index, packet) = next.map_err(|error| error.to_string())?;
         if index != stream_index {
-            sent.push((index, packet));
             continue;
         }
+        let bytes = packet.size();
         let feed = feed_packet(device, &packet, &mut primed);
-        match feed {
-            Feed::Accepted => sent.push((index, packet)),
-            Feed::Stopped => {
-                unsent.push((index, packet));
-                stop = true;
+        let output_error = matches!(feed, Feed::Accepted { output_error: true });
+        let accepted = matches!(
+            feed,
+            Feed::Accepted {
+                output_error: false
             }
+        );
+        held.push(if matches!(feed, Feed::Pending) {
+            ProbePacket::Retry(packet)
+        } else {
+            ProbePacket::Replay(packet)
+        });
+        retained_bytes = retained_bytes.saturating_add(bytes);
+        if !accepted {
+            stop = true;
+        }
+        if !output_error && probe_retention_full(held.len(), retained_bytes) {
+            bounded = true;
         }
     }
-    let action = probe_action(device.format_chosen(), device.is_software_fallback(), true);
+    let action = if bounded {
+        ProbeAction::ReopenSoftware
+    } else {
+        probe_action(device.format_chosen(), device.is_software_fallback(), true)
+    };
     Ok(Negotiation {
         action,
-        sent,
-        unsent,
+        held,
         primed,
     })
 }
@@ -816,12 +900,12 @@ impl FFmpegDecoder {
                         if negotiation.action == ProbeAction::ReopenSoftware {
                             drop(device);
                             warn!(
-                                "Hardware format was rejected, reopening with software threading"
+                                "Hardware negotiation did not stay on the device, reopening with software threading"
                             );
                             let mut software = open_decoder(&input, true, width, height)?;
                             replay_retained(
                                 &mut software,
-                                negotiation.sent.iter().chain(negotiation.unsent.iter()),
+                                negotiation.held.iter(),
                                 stream_index,
                                 &mut primed,
                                 &mut replay,
@@ -833,7 +917,14 @@ impl FFmpegDecoder {
                                 hw_device_type
                             );
                             primed = negotiation.primed;
-                            replay = VecDeque::from(negotiation.unsent);
+                            replay = negotiation
+                                .held
+                                .into_iter()
+                                .filter_map(|packet| match packet {
+                                    ProbePacket::Retry(packet) => Some((stream_index, packet)),
+                                    ProbePacket::Replay(_) => None,
+                                })
+                                .collect();
                             OpenedDecoder::Hardware(device)
                         }
                     }
@@ -936,32 +1027,40 @@ enum FrameSource<'a> {
 pub struct FramesIter<'a> {
     source: FrameSource<'a>,
     packets: DecoderPackets<'a>,
-    primed: &'a mut VecDeque<avframe::Video>,
+    primed: &'a mut VecDeque<Primed>,
     replay: &'a mut VecDeque<(usize, ffmpeg::Packet)>,
     stream_index: usize,
     eof_sent: bool,
 }
 
+fn probe_packet(packet: &ProbePacket) -> &ffmpeg::Packet {
+    match packet {
+        ProbePacket::Replay(packet) | ProbePacket::Retry(packet) => packet,
+    }
+}
+
 fn replay_retained<'a>(
     decoder: &mut avcodec::decoder::Video,
-    packets: impl Iterator<Item = &'a (usize, ffmpeg::Packet)>,
+    packets: impl Iterator<Item = &'a ProbePacket>,
     stream_index: usize,
-    primed: &mut VecDeque<avframe::Video>,
+    primed: &mut VecDeque<Primed>,
     replay: &mut VecDeque<(usize, ffmpeg::Packet)>,
 ) {
-    let mut pending = packets.filter(move |packet| packet.0 == stream_index);
+    let mut pending = packets;
     loop {
-        let Some((_, packet)) = pending.next() else {
+        let Some(packet) = pending.next() else {
             break;
         };
-        if matches!(feed_packet(decoder, packet, primed), Feed::Accepted) {
-            continue;
+        match feed_packet(decoder, probe_packet(packet), primed) {
+            Feed::Accepted { .. } | Feed::Rejected => {}
+            Feed::Pending => {
+                replay.push_back((stream_index, probe_packet(packet).clone()));
+                for packet in pending {
+                    replay.push_back((stream_index, probe_packet(packet).clone()));
+                }
+                break;
+            }
         }
-        replay.push_back((stream_index, packet.clone()));
-        for (_, packet) in pending {
-            replay.push_back((stream_index, packet.clone()));
-        }
-        break;
     }
 }
 
@@ -1037,8 +1136,11 @@ impl<'a> Iterator for FramesIter<'a> {
             return demuxer.next_frame();
         }
 
-        if let Some(frame) = self.primed.pop_front() {
-            return self.publish(frame);
+        if let Some(primed) = self.primed.pop_front() {
+            return match primed {
+                Primed::Frame(frame) => self.publish(frame),
+                Primed::Error(error) => Some(Err(FrameError::Decode(error))),
+            };
         }
 
         let mut frame = avframe::Video::empty();
@@ -1180,11 +1282,39 @@ mod tests {
         assert!(bit_depth_above_8(avformat::Pixel::None, hevc, &record));
         record[17] = 0;
         assert!(!bit_depth_above_8(avformat::Pixel::None, hevc, &record));
+        record[17] = 6;
+        assert!(bit_depth_above_8(avformat::Pixel::None, hevc, &record));
+        record[17] = 7;
+        assert!(!bit_depth_above_8(avformat::Pixel::None, hevc, &record));
 
         // High 10: profile 110, seq_parameter_set_id 0, chroma 4:2:0,
         // bit_depth_luma_minus8 2.
         let high10 = avc_record(&[0x67, 110, 0, 31, 0b1010_0110]);
         assert!(bit_depth_above_8(avformat::Pixel::None, h264, &high10));
+    }
+
+    #[test]
+    fn malformed_avc_bit_depth_does_not_overflow() {
+        let h264 = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264;
+        // ue(0), ue(1), then ue(255) and ue(248). Both sit in 248..=255, where
+        // adding 8 overflows a byte.
+        let two_fifty_five = avc_record(&[0x67, 100, 0, 31, 0xa0, 0x08, 0x00]);
+        assert!(!bit_depth_above_8(
+            avformat::Pixel::None,
+            h264,
+            &two_fifty_five
+        ));
+        let two_forty_eight = avc_record(&[0x67, 100, 0, 31, 0xa0, 0x1f, 0x20]);
+        assert!(!bit_depth_above_8(
+            avformat::Pixel::None,
+            h264,
+            &two_forty_eight
+        ));
+        let seven = avc_record(&[0x67, 100, 0, 31, 0xa1, 0x00]);
+        assert!(!bit_depth_above_8(avformat::Pixel::None, h264, &seven));
+        // ue(0), ue(1), ue(6) is the largest legal value and is 14-bit.
+        let fourteen = avc_record(&[0x67, 100, 0, 31, 0xa3, 0x80]);
+        assert!(bit_depth_above_8(avformat::Pixel::None, h264, &fourteen));
     }
 
     #[test]
@@ -1197,10 +1327,87 @@ mod tests {
     fn probe_keeps_feeding_until_get_format_chooses() {
         assert_eq!(probe_action(false, false, false), ProbeAction::FeedAnother);
         assert_eq!(probe_action(false, true, false), ProbeAction::FeedAnother);
-        assert_eq!(probe_action(false, false, true), ProbeAction::KeepHardware);
+        assert_eq!(
+            probe_action(false, false, true),
+            ProbeAction::ReopenSoftware
+        );
+        assert_eq!(probe_action(false, true, true), ProbeAction::ReopenSoftware);
         assert_eq!(probe_action(true, false, true), ProbeAction::KeepHardware);
         assert_eq!(probe_action(true, true, false), ProbeAction::ReopenSoftware);
         assert_eq!(probe_action(true, true, true), ProbeAction::ReopenSoftware);
+    }
+
+    #[test]
+    fn probe_retention_stops_at_the_packet_or_byte_bound() {
+        assert!(!probe_retention_full(63, 1024));
+        assert!(probe_retention_full(MAX_PROBE_PACKETS, 1024));
+        assert!(probe_retention_full(1, MAX_PROBE_BYTES));
+        assert!(!probe_retention_full(1, MAX_PROBE_BYTES - 1));
+    }
+
+    struct ScriptedSink {
+        sends: Vec<Result<(), ffmpeg::Error>>,
+        receives: Vec<Result<(), ffmpeg::Error>>,
+    }
+
+    impl PacketSink for ScriptedSink {
+        fn sink_send(&mut self, _packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
+            self.sends.remove(0)
+        }
+
+        fn sink_receive(&mut self, _frame: &mut avframe::Video) -> Result<(), ffmpeg::Error> {
+            self.receives.remove(0)
+        }
+    }
+
+    #[test]
+    fn hard_decode_errors_stay_in_order_and_are_not_retried() {
+        ffmpeg::init().unwrap();
+        let packet = ffmpeg::Packet::empty();
+        let invalid = ffmpeg::Error::InvalidData;
+        let again = ffmpeg::Error::Other {
+            errno: ffmpeg::sys::EAGAIN,
+        };
+
+        let mut sink = ScriptedSink {
+            sends: vec![Ok(())],
+            receives: vec![Ok(()), Err(invalid)],
+        };
+        let mut primed = VecDeque::new();
+        assert!(matches!(
+            feed_packet(&mut sink, &packet, &mut primed),
+            Feed::Accepted { output_error: true }
+        ));
+        assert!(matches!(primed.pop_front(), Some(Primed::Frame(_))));
+        assert!(matches!(
+            primed.pop_front(),
+            Some(Primed::Error(ffmpeg::Error::InvalidData))
+        ));
+
+        let mut sink = ScriptedSink {
+            sends: vec![Err(invalid)],
+            receives: vec![],
+        };
+        let mut primed = VecDeque::new();
+        assert!(matches!(
+            feed_packet(&mut sink, &packet, &mut primed),
+            Feed::Rejected
+        ));
+        assert!(matches!(
+            primed.pop_front(),
+            Some(Primed::Error(ffmpeg::Error::InvalidData))
+        ));
+
+        let mut sink = ScriptedSink {
+            sends: vec![Err(again)],
+            receives: vec![Err(again)],
+        };
+        let mut primed = VecDeque::new();
+        assert!(matches!(
+            feed_packet(&mut sink, &packet, &mut primed),
+            Feed::Pending
+        ));
+        assert!(primed.is_empty());
     }
 
     #[test]
@@ -2084,9 +2291,9 @@ mod tests {
             let path = directory.path().join(format!("{label}.mkv"));
             encode_libx264(&path, width, height, frames);
             let sample = |hw| -> (f64, usize, i32, usize, bool) {
+                let start = std::time::Instant::now();
                 let mut decoder = open_with_node(&path, hw, None);
                 let threads = unsafe { (*decoder.decoder().as_ptr()).thread_count };
-                let start = std::time::Instant::now();
                 let mut count = 0usize;
                 let mut failed = false;
                 for frame in decoder.frames() {

@@ -780,7 +780,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn vaapi_permission_denied_comes_from_the_node_open() {
         use std::os::unix::fs::PermissionsExt;
@@ -820,24 +820,22 @@ mod tests {
         denied.set_mode(0o000);
         std::fs::set_permissions(&path, denied).unwrap();
 
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-        {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                assert_eq!(
-                    vaapi_node_failure(path.to_str().unwrap()),
-                    "vaapi device permission denied"
-                );
-            }
-            Ok(_) => {
-                assert!(
-                    effective_uid() == 0 || cap_dac_override(),
-                    "mode 000 opened without root or CAP_DAC_OVERRIDE"
-                );
-            }
-            Err(error) => panic!("opening a mode 000 node returned {error}"),
+        if effective_uid() == 0 || cap_dac_override() {
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path);
+        } else {
+            let error = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect_err("mode 000 should deny an unprivileged open");
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                vaapi_node_failure(path.to_str().unwrap()),
+                "vaapi device permission denied"
+            );
         }
 
         let missing = dir.join("missing");
@@ -847,20 +845,16 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn effective_uid() -> u32 {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        status
-            .lines()
-            .find_map(|line| {
-                let rest = line.strip_prefix("Uid:")?;
-                rest.split_whitespace().nth(1)?.parse().ok()
-            })
-            .unwrap_or(u32::MAX)
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
     }
 
     /// `CAP_DAC_OVERRIDE` is capability bit 1 in `CapEff`.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn cap_dac_override() -> bool {
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let Some(hex) = status.lines().find_map(|line| line.strip_prefix("CapEff:")) else {
