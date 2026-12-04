@@ -1,5 +1,5 @@
 use cap_enc_ffmpeg::RelocatableSource;
-use cap_video_decode::FFmpegDecoder;
+use cap_video_decode::{FFmpegDecoder, FrameError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,7 +24,7 @@ fn file_digest(path: &Path) -> Result<String, String> {
 }
 
 fn fingerprint(
-    frames: impl IntoIterator<Item = Result<ffmpeg::frame::Video, ffmpeg::Error>>,
+    frames: impl IntoIterator<Item = Result<ffmpeg::frame::Video, FrameError>>,
 ) -> Result<Value, String> {
     let mut hash = Sha256::new();
     let mut timestamps = Vec::new();

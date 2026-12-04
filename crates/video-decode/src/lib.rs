@@ -8,7 +8,7 @@ pub mod scripted;
 
 #[cfg(target_os = "macos")]
 pub use avassetreader::{AVAssetReaderDecoder, KeyframeIndex};
-pub use ffmpeg::FFmpegDecoder;
+pub use ffmpeg::{FFmpegDecoder, FrameError};
 #[cfg(target_os = "windows")]
 pub use media_foundation::{
     FrameTextures, MFDecodedFrame, MFDecoderCapabilities, MediaFoundationDecoder, NV12Data,

@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -93,6 +93,7 @@ impl Script {
 struct Counters {
     reader_starts: AtomicU64,
     seeks: AtomicU64,
+    ffmpeg_opens: AtomicU64,
 }
 
 pub(crate) struct ScriptState {
@@ -103,6 +104,8 @@ pub(crate) struct ScriptState {
     failing_samples: Mutex<Vec<usize>>,
     ffmpeg_failures: Mutex<Vec<usize>>,
     hardware_failures: Mutex<Vec<usize>>,
+    transfer_failures: Mutex<Vec<usize>>,
+    force_hardware: AtomicBool,
     #[cfg(target_os = "macos")]
     samples: Mutex<HashMap<usize, avf::SharedSample>>,
 }
@@ -136,6 +139,11 @@ impl ScriptState {
 
     fn emulates_hardware(&self) -> bool {
         !self.hardware_failures.lock().unwrap().is_empty()
+            || !self.transfer_failures.lock().unwrap().is_empty()
+    }
+
+    fn transfer_fails_at(&self, index: usize) -> bool {
+        self.transfer_failures.lock().unwrap().contains(&index)
     }
 
     fn record_vend(&self, index: usize) {
@@ -226,6 +234,11 @@ impl Registration {
         self.state.counters.seeks.load(Ordering::Relaxed)
     }
 
+    /// FFmpeg decoders opened for this script, including a software reopen.
+    pub fn ffmpeg_opens(&self) -> u64 {
+        self.state.counters.ffmpeg_opens.load(Ordering::Relaxed)
+    }
+
     /// The next AVAssetReader that reaches `index` fails there instead of
     /// vending it, as a native reader does with a decode error: it vends
     /// nothing more and reports the failure. Once per call.
@@ -246,6 +259,24 @@ impl Registration {
     pub fn fail_ffmpeg_hardware_decode_from(&self, index: usize) {
         self.state.hardware_failures.lock().unwrap().push(index);
     }
+
+    /// The hardware reader fails to download sample `index`. Software readers
+    /// still vend it. The renderer treats this as a transfer failure, not a
+    /// bitstream error.
+    pub fn fail_ffmpeg_hardware_transfer_at(&self, index: usize) {
+        self.state.transfer_failures.lock().unwrap().push(index);
+    }
+
+    /// Linux tests opt into a hardware device for this script. Production
+    /// decode stays on software unless `CAP_LINUX_HW_DECODE` is set.
+    pub fn request_hardware_decode(&self) {
+        self.state.force_hardware.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether a test asked Linux to open this script with a hardware device.
+pub fn hardware_requested(path: &Path) -> bool {
+    lookup(path).is_some_and(|state| state.force_hardware.load(Ordering::Relaxed))
 }
 
 impl Drop for Registration {
@@ -270,6 +301,8 @@ pub fn register(script: Script) -> Registration {
         failing_samples: Mutex::new(Vec::new()),
         ffmpeg_failures: Mutex::new(Vec::new()),
         hardware_failures: Mutex::new(Vec::new()),
+        transfer_failures: Mutex::new(Vec::new()),
+        force_hardware: AtomicBool::new(false),
         #[cfg(target_os = "macos")]
         samples: Mutex::new(HashMap::new()),
     });
@@ -308,6 +341,7 @@ pub(crate) struct Demuxer {
 impl Demuxer {
     pub(crate) fn new(state: Arc<ScriptState>, hardware_requested: bool) -> Self {
         let hardware = hardware_requested && state.emulates_hardware();
+        state.counters.ffmpeg_opens.fetch_add(1, Ordering::Relaxed);
         Self {
             state,
             next: 0,
@@ -345,14 +379,21 @@ impl Demuxer {
         Ok(())
     }
 
-    pub(crate) fn next_frame(&mut self) -> Option<Result<ffmpeg::frame::Video, ffmpeg::Error>> {
+    pub(crate) fn next_frame(
+        &mut self,
+    ) -> Option<Result<ffmpeg::frame::Video, crate::ffmpeg::FrameError>> {
         let frame = self.state.script.frames.get(self.next)?;
         let index = self.next;
         self.next += 1;
+        if self.hardware && self.state.transfer_fails_at(index) {
+            return Some(Err(crate::ffmpeg::FrameError::HardwareTransfer));
+        }
         if self.state.ffmpeg_decode_fails_at(index, frame.keyframe)
             || (self.hardware && self.state.hardware_decode_fails_at(index))
         {
-            return Some(Err(ffmpeg::Error::External));
+            return Some(Err(crate::ffmpeg::FrameError::Decode(
+                ffmpeg::Error::External,
+            )));
         }
         self.state.record_vend(index);
         let mut video =

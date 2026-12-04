@@ -3845,4 +3845,59 @@ mod managed_worker_tests {
         drop(handle);
         join.join().unwrap();
     }
+
+    async fn transfer_frames(
+        handle: &AsyncVideoDecoderHandle,
+        samples: impl IntoIterator<Item = u32>,
+    ) {
+        for sample in samples {
+            let time = (sample as f32 + 0.25) / 30.0;
+            let frame = handle.get_frame(time).await.expect("playback frame");
+            assert_eq!(scripted_sample(&frame), Some(sample), "sample {sample}");
+        }
+    }
+
+    /// A failed hardware download before the first picture reopens in software
+    /// and still delivers that picture.
+    #[tokio::test]
+    async fn ffmpeg_reopens_software_when_the_first_hardware_transfer_fails() {
+        let registration = cap_video_decode::scripted::register(keyframe_every_61());
+        registration.request_hardware_decode();
+        registration.fail_ffmpeg_hardware_transfer_at(0);
+        let (handle, join) =
+            ordinary_worker_with_fps(registration.path().to_path_buf(), 0.0, true, 30).await;
+        assert_eq!(handle.decoder_type(), DecoderType::FFmpegSoftware);
+        assert!(
+            registration.ffmpeg_opens() >= 2,
+            "a transfer failure reopens a software decoder, opens={}",
+            registration.ffmpeg_opens()
+        );
+        transfer_frames(&handle, [0, 1, 61]).await;
+        drop(handle);
+        join.join().unwrap();
+    }
+
+    /// A failed hardware download after pictures have been served reopens once
+    /// in software and replays from the preceding keyframe.
+    #[tokio::test]
+    async fn ffmpeg_reopens_software_when_a_later_hardware_transfer_fails() {
+        let registration = cap_video_decode::scripted::register(keyframe_every_61());
+        registration.request_hardware_decode();
+        registration.fail_ffmpeg_hardware_transfer_at(10);
+        let (handle, join) =
+            ordinary_worker_with_fps(registration.path().to_path_buf(), 0.0, true, 30).await;
+        assert_eq!(handle.decoder_type(), DecoderType::FFmpegHardware);
+        transfer_frames(&handle, 0..20).await;
+        assert!(
+            registration.seeks() >= 1,
+            "transfer recovery seeks to the preceding keyframe"
+        );
+        assert!(
+            registration.ffmpeg_opens() >= 2,
+            "a transfer failure reopens a software decoder, opens={}",
+            registration.ffmpeg_opens()
+        );
+        drop(handle);
+        join.join().unwrap();
+    }
 }

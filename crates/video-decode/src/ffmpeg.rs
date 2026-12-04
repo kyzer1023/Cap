@@ -29,6 +29,33 @@ impl Default for HwDecoderCapabilities {
 
 static HW_CAPABILITIES: OnceLock<HwDecoderCapabilities> = OnceLock::new();
 
+/// A picture the decoder could not produce. [`FrameError::HardwareTransfer`]
+/// is a surface that never became a CPU frame. Callers reopen in software.
+/// [`FrameError::Decode`] is a bitstream or demuxer failure and keeps the
+/// existing hold-or-retry behaviour.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameError {
+    Decode(ffmpeg::Error),
+    HardwareTransfer,
+}
+
+impl FrameError {
+    pub fn is_hardware_transfer(&self) -> bool {
+        matches!(self, Self::HardwareTransfer)
+    }
+}
+
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(error) => write!(formatter, "{error}"),
+            Self::HardwareTransfer => formatter.write_str("hardware frame transfer failed"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
 #[cfg(target_os = "windows")]
 fn query_d3d11_video_decoder_capabilities() -> HwDecoderCapabilities {
     use windows::{
@@ -171,6 +198,65 @@ pub fn chroma_is_420(
         ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC => hevc_record_chroma_is_420(record),
         _ => None,
     }
+}
+
+fn pixel_luma_depth(format: avformat::Pixel) -> Option<u8> {
+    let descriptor = format.descriptor()?;
+    let depth = unsafe { (*descriptor.as_ptr()).comp[0].depth };
+    u8::try_from(depth).ok().filter(|depth| *depth > 0)
+}
+
+/// Main 10 and other >8-bit streams. Hardware download only accepts 8-bit
+/// NV12 or YUV420P, so these open in software instead of failing mid-stream.
+pub fn bit_depth_above_8(
+    format: avformat::Pixel,
+    parameters: &ffmpeg::ffi::AVCodecParameters,
+) -> bool {
+    if pixel_luma_depth(format).is_some_and(|depth| depth > 8) {
+        return true;
+    }
+    if parameters.bits_per_raw_sample > 8 || parameters.bits_per_coded_sample > 8 {
+        return true;
+    }
+    if parameters.extradata.is_null() || parameters.extradata_size <= 0 {
+        return false;
+    }
+    let record = unsafe {
+        std::slice::from_raw_parts(parameters.extradata, parameters.extradata_size as usize)
+    };
+    let depth = match parameters.codec_id {
+        ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264 => avc_bit_depth(record),
+        ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC => hevc_bit_depth(record),
+        _ => None,
+    };
+    depth.is_some_and(|depth| depth > 8)
+}
+
+/// `bitDepthLumaMinus8` in an `hvcC` record, the byte after `chromaFormat`.
+fn hevc_bit_depth(record: &[u8]) -> Option<u8> {
+    (record.len() > 17 && record[0] == 1).then(|| 8 + (record[17] & 0b111))
+}
+
+/// `bit_depth_luma_minus8` from the first SPS. Profiles below High are 8-bit.
+fn avc_bit_depth(record: &[u8]) -> Option<u8> {
+    const CHROMA_PROFILES: [u8; 13] =
+        [100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135];
+    if record.len() < 8 || record[0] != 1 || record[5] & 0x1f == 0 {
+        return None;
+    }
+    let length = usize::from(u16::from_be_bytes([record[6], record[7]]));
+    let sps = record.get(8..8 + length)?;
+    let profile = *sps.get(1)?;
+    if !CHROMA_PROFILES.contains(&profile) {
+        return Some(8);
+    }
+    let mut bits = RbspBits::new(sps.get(4..)?);
+    bits.exp_golomb()?;
+    let chroma = bits.exp_golomb()?;
+    if chroma == 3 {
+        bits.read_bit()?;
+    }
+    Some(8 + u8::try_from(bits.exp_golomb()?).ok()?)
 }
 
 /// `chromaFormat` in an `hvcC` record (ISO/IEC 14496-15 8.3.3.1).
@@ -514,6 +600,16 @@ impl FFmpegDecoder {
             Some(hw_device_type) => {
                 let mut decoder = open(false)?;
                 let parameters = unsafe { &*input_stream.parameters().as_ptr() };
+                if bit_depth_above_8(decoder.format(), parameters) {
+                    info!("Video {width}x{height} is above 8-bit, using software decode");
+                    return Ok(FFmpegDecoder {
+                        decoder: open(true)?,
+                        input,
+                        stream_index,
+                        hw_device: None,
+                        start_time,
+                    });
+                }
                 if chroma_is_420(decoder.format(), parameters) == Some(false) {
                     info!("Video {width}x{height} has full chroma, using software decode");
                     return Ok(FFmpegDecoder {
@@ -596,6 +692,14 @@ impl FFmpegDecoder {
             .as_ref()
             .is_some_and(|device| !device.is_software_fallback())
     }
+
+    /// VAAPI surfaces downloaded to a CPU frame during this decoder's life.
+    pub fn hardware_downloads(&self) -> usize {
+        self.hw_device
+            .as_ref()
+            .map(HwDevice::downloads)
+            .unwrap_or(0)
+    }
 }
 
 unsafe impl Send for FFmpegDecoder {}
@@ -626,7 +730,7 @@ impl FramesIter<'_> {
 }
 
 impl<'a> Iterator for FramesIter<'a> {
-    type Item = Result<avframe::Video, avutil::error::Error>;
+    type Item = Result<avframe::Video, FrameError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         #[cfg(feature = "scripted")]
@@ -645,7 +749,7 @@ impl<'a> Iterator for FramesIter<'a> {
                             Ok(None) => Some(Ok(frame)),
                             Err(error) => {
                                 warn!("hardware frame download failed: {error}");
-                                Some(Err(avutil::error::Error::External))
+                                Some(Err(FrameError::HardwareTransfer))
                             }
                         },
                         None => Some(Ok(frame)),
@@ -655,21 +759,21 @@ impl<'a> Iterator for FramesIter<'a> {
                     return None;
                 }
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
-                Err(e) => return Some(Err(e)),
+                Err(error) => return Some(Err(FrameError::Decode(error))),
             }
 
             // Frame threads hold up to thread_count - 1 decoded frames; only
             // an end-of-stream signal drains them at the end of the input.
             let (stream_index, packet) = match self.packets.next() {
                 Some(Ok(packet)) => packet,
-                Some(Err(error)) => return Some(Err(error)),
+                Some(Err(error)) => return Some(Err(FrameError::Decode(error))),
                 None if self.eof_sent => return None,
                 None => {
                     self.eof_sent = true;
                     match self.decoder.send_eof() {
                         Ok(()) => continue,
                         Err(ffmpeg::Error::Eof) => return None,
-                        Err(e) => return Some(Err(e)),
+                        Err(error) => return Some(Err(FrameError::Decode(error))),
                     }
                 }
             };
@@ -682,7 +786,7 @@ impl<'a> Iterator for FramesIter<'a> {
                 Ok(_) => {}
                 Err(ffmpeg::Error::Eof) => return None,
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
-                Err(e) => return Some(Err(e)),
+                Err(error) => return Some(Err(FrameError::Decode(error))),
             }
         }
     }
@@ -763,6 +867,93 @@ mod tests {
         let parameters =
             parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC, &mut annex_b);
         assert_eq!(chroma_is_420(avformat::Pixel::None, &parameters), None);
+    }
+
+    #[test]
+    fn main10_and_high10_records_are_above_8_bit() {
+        let empty: ffmpeg::ffi::AVCodecParameters = unsafe { std::mem::zeroed() };
+        assert!(bit_depth_above_8(avformat::Pixel::YUV420P10LE, &empty));
+        assert!(bit_depth_above_8(avformat::Pixel::P010LE, &empty));
+        assert!(!bit_depth_above_8(avformat::Pixel::NV12, &empty));
+        assert!(!bit_depth_above_8(avformat::Pixel::YUV420P, &empty));
+
+        let mut hevc = vec![0u8; 23];
+        hevc[0] = 1;
+        hevc[16] = 1;
+        hevc[17] = 2;
+        let parameters =
+            parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC, &mut hevc);
+        assert!(bit_depth_above_8(avformat::Pixel::None, &parameters));
+        hevc[17] = 0;
+        let parameters =
+            parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC, &mut hevc);
+        assert!(!bit_depth_above_8(avformat::Pixel::None, &parameters));
+
+        // High 10: profile 110, seq_parameter_set_id 0, chroma 4:2:0,
+        // bit_depth_luma_minus8 2.
+        let mut high10 = avc_record(&[0x67, 110, 0, 31, 0b1010_0110]);
+        let parameters =
+            parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264, &mut high10);
+        assert!(bit_depth_above_8(avformat::Pixel::None, &parameters));
+    }
+
+    #[test]
+    fn nv12_chroma_row_includes_both_samples() {
+        ffmpeg::init().unwrap();
+        let nv12 = avframe::Video::new(avformat::Pixel::NV12, 8, 4);
+        assert_eq!(plane_row_bytes(&nv12, 0), 8);
+        assert_eq!(plane_row_bytes(&nv12, 1), 8);
+        let planar = avframe::Video::new(avformat::Pixel::YUV420P, 8, 4);
+        assert_eq!(plane_row_bytes(&planar, 1), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn main10_delivers_10_bit_frames_in_software() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("main10.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=160x90:rate=30",
+                "-frames:v",
+                "4",
+                "-c:v",
+                "libx265",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-profile:v",
+                "main10",
+                "-tag:v",
+                "hvc1",
+                "-x265-params",
+                "log-level=error",
+            ])
+            .arg(&path)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success(), "ffmpeg main10 encode failed: {status}");
+        let mut decoder =
+            FFmpegDecoder::new(&path, Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)).unwrap();
+        assert!(!decoder.is_hardware_accelerated());
+        let pictures = decode_pictures(&mut decoder);
+        assert_eq!(pictures.len(), 4);
+        for picture in &pictures {
+            let depth = pixel_luma_depth(picture.format).expect("bit depth");
+            assert!(
+                depth >= 10,
+                "{:?} delivered at {depth} bits",
+                picture.format
+            );
+            assert!(!picture.y.is_empty());
+        }
+        assert_eq!(decoder.hardware_downloads(), 0);
     }
 
     #[test]
@@ -1103,7 +1294,7 @@ mod tests {
         assert_eq!(decoder.reset(0.0), Err(ffmpeg::Error::Exit));
         assert!(matches!(
             decoder.frames().next(),
-            Some(Err(ffmpeg::Error::Exit))
+            Some(Err(FrameError::Decode(ffmpeg::Error::Exit)))
         ));
         drop(decoder);
         assert!(owner.upgrade().is_none());
@@ -1228,18 +1419,85 @@ mod tests {
         height: u32,
         packed: Vec<u8>,
         y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+    }
+
+    /// Bytes of one plane row. `plane_width` is in samples, and an NV12 chroma
+    /// sample is a U/V pair, so the row is wider than the sample count.
+    fn plane_row_bytes(frame: &avframe::Video, plane: usize) -> usize {
+        let samples = frame.plane_width(plane) as usize;
+        let step = frame
+            .format()
+            .descriptor()
+            .and_then(|descriptor| {
+                let components = unsafe { &(*descriptor.as_ptr()).comp };
+                components
+                    .iter()
+                    .find(|component| component.plane == plane as i32 && component.step > 0)
+                    .map(|component| component.step as usize)
+            })
+            .unwrap_or(1);
+        samples * step
     }
 
     fn plane_rows(frame: &avframe::Video, plane: usize) -> Vec<u8> {
-        let width = frame.plane_width(plane) as usize;
         let height = frame.plane_height(plane) as usize;
         let stride = frame.stride(plane);
+        let row_bytes = plane_row_bytes(frame, plane).min(stride);
         frame
             .data(plane)
             .chunks(stride)
             .take(height)
-            .flat_map(|row| row.iter().take(width).copied())
+            .flat_map(|row| row.iter().take(row_bytes).copied())
             .collect()
+    }
+
+    fn max_abs_diff(left: &[u8], right: &[u8]) -> u8 {
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| left.abs_diff(*right))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn assert_cpu_frame_close(frame: &avframe::Video, software: &DecodedPicture) {
+        assert_eq!(frame.pts(), software.pts);
+        assert_eq!(
+            (frame.width(), frame.height()),
+            (software.width, software.height)
+        );
+        let y = plane_rows(frame, 0);
+        assert_eq!(y.len(), software.y.len());
+        let y_diff = max_abs_diff(&y, &software.y);
+        assert!(y_diff <= 4, "luma differs by {y_diff}");
+        match frame.format() {
+            avformat::Pixel::NV12 | avformat::Pixel::NV21 => {
+                let uv = plane_rows(frame, 1);
+                let interleaved: Vec<u8> = software
+                    .u
+                    .iter()
+                    .zip(&software.v)
+                    .flat_map(|(u, v)| [*u, *v])
+                    .collect();
+                assert_eq!(uv.len(), interleaved.len(), "NV12 chroma row width");
+                let uv_diff = max_abs_diff(&uv, &interleaved);
+                assert!(uv_diff <= 4, "chroma differs by {uv_diff}");
+            }
+            avformat::Pixel::YUV420P | avformat::Pixel::YUVJ420P => {
+                let u = plane_rows(frame, 1);
+                let v = plane_rows(frame, 2);
+                assert_eq!(u.len(), software.u.len());
+                assert_eq!(v.len(), software.v.len());
+                let u_diff = max_abs_diff(&u, &software.u);
+                let v_diff = max_abs_diff(&v, &software.v);
+                assert!(
+                    u_diff <= 4 && v_diff <= 4,
+                    "chroma differs by {u_diff}/{v_diff}"
+                );
+            }
+            other => panic!("hardware download returned {other:?}"),
+        }
     }
 
     fn decoded_picture(frame: &avframe::Video) -> DecodedPicture {
@@ -1247,12 +1505,23 @@ mod tests {
         for plane in 0..frame.planes() {
             packed.extend(plane_rows(frame, plane));
         }
+        let planes = frame.planes();
         DecodedPicture {
             format: frame.format(),
             pts: frame.pts(),
             width: frame.width(),
             height: frame.height(),
             y: plane_rows(frame, 0),
+            u: if planes > 1 {
+                plane_rows(frame, 1)
+            } else {
+                Vec::new()
+            },
+            v: if planes > 2 {
+                plane_rows(frame, 2)
+            } else {
+                Vec::new()
+            },
             packed,
         }
     }
@@ -1341,30 +1610,28 @@ mod tests {
         let mut candidate = FFmpegDecoder::new(&path, Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI))
             .expect("default vaapi node");
         let expected = decode_pictures(&mut software);
-        if candidate.is_hardware_accelerated() {
-            let frames: Vec<_> = candidate
-                .frames()
-                .map(|frame| frame.expect("vaapi frame"))
-                .collect();
-            assert_eq!(frames.len(), expected.len());
+        let frames: Vec<_> = candidate
+            .frames()
+            .map(|frame| frame.expect("decoded frame"))
+            .collect();
+        assert_eq!(frames.len(), expected.len());
+        if candidate.hardware_downloads() == frames.len() {
             for (frame, want) in frames.iter().zip(&expected) {
-                assert_eq!(frame.format(), avformat::Pixel::NV12);
-                assert_eq!(frame.pts(), want.pts);
-                assert_eq!((frame.width(), frame.height()), (want.width, want.height));
-                let diff = plane_rows(frame, 0)
-                    .iter()
-                    .zip(&want.y)
-                    .map(|(got, want)| got.abs_diff(*want))
-                    .max()
-                    .unwrap_or(0);
-                assert!(diff <= 4, "VAAPI luma differs from software by {diff}");
+                assert!(matches!(
+                    frame.format(),
+                    avformat::Pixel::NV12
+                        | avformat::Pixel::NV21
+                        | avformat::Pixel::YUV420P
+                        | avformat::Pixel::YUVJ420P
+                ));
+                assert_cpu_frame_close(frame, want);
             }
-            assert!(candidate.is_hardware_accelerated());
         } else {
+            assert_eq!(candidate.hardware_downloads(), 0);
             let threads = unsafe { (*candidate.decoder().as_ptr()).thread_count };
             assert!(threads >= 2, "software fallback thread_count={threads}");
-            let actual = decode_pictures(&mut candidate);
-            for (got, want) in actual.iter().zip(&expected) {
+            for (frame, want) in frames.iter().zip(&expected) {
+                let got = decoded_picture(frame);
                 assert_eq!(got.packed, want.packed);
                 assert_eq!(got.format, want.format);
             }
@@ -1415,11 +1682,11 @@ mod tests {
             "logical_cpus={cpus} debug_assertions={}",
             cfg!(debug_assertions)
         );
-        println!(
-            "default_node={} exists={}",
-            ffmpeg_hw_device::resolve_vaapi_node(None, None),
-            std::path::Path::new("/dev/dri/renderD128").exists()
+        let node = ffmpeg_hw_device::resolve_vaapi_node(
+            None,
+            std::env::var("CAP_VAAPI_DEVICE").ok().as_deref(),
         );
+        println!("resolved_node={}", node.as_deref().unwrap_or("none"));
         println!("profile: cargo test --release (workspace release). warmup=3 n=15");
 
         let directory = tempfile::tempdir().unwrap();
@@ -1428,65 +1695,81 @@ mod tests {
         for (label, width, height, frames) in [("1080p", 1920, 1080, 60), ("4k", 3840, 2160, 24)] {
             let path = directory.path().join(format!("{label}.mkv"));
             encode_libx264(&path, width, height, frames);
-            let sample = |hw, node| -> (f64, bool, i32, usize) {
-                let mut decoder = open_with_node(&path, hw, node);
-                let hardware = decoder.is_hardware_accelerated();
+            let sample = |hw| -> (f64, usize, i32, usize, bool) {
+                let mut decoder = open_with_node(&path, hw, None);
                 let threads = unsafe { (*decoder.decoder().as_ptr()).thread_count };
                 let start = std::time::Instant::now();
                 let mut count = 0usize;
+                let mut failed = false;
                 for frame in decoder.frames() {
-                    let frame = frame.expect("benchmark frame");
-                    std::hint::black_box(frame.pts());
-                    count += 1;
+                    match frame {
+                        Ok(frame) => {
+                            std::hint::black_box(frame.pts());
+                            count += 1;
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
                 }
-                let per_frame = start.elapsed().as_secs_f64() * 1000.0 / count as f64;
-                (per_frame, hardware, threads, count)
+                let downloads = decoder.hardware_downloads();
+                let per_frame = if count == 0 {
+                    0.0
+                } else {
+                    start.elapsed().as_secs_f64() * 1000.0 / count as f64
+                };
+                (per_frame, downloads, threads, count, failed)
+            };
+            let vaapi_run = |downloads: usize, count: usize, failed: bool| {
+                !failed && downloads == count && count == frames
             };
             for _ in 0..WARMUP {
-                sample(None, None);
+                sample(None);
             }
             let mut software = Vec::with_capacity(SAMPLES);
             let mut software_threads = 0;
             for _ in 0..SAMPLES {
-                let (per_frame, hardware, threads, count) = sample(None, None);
-                assert!(!hardware);
+                let (per_frame, downloads, threads, count, failed) = sample(None);
+                assert!(!failed);
+                assert_eq!(downloads, 0);
                 assert_eq!(count, frames);
                 software_threads = threads;
                 software.push(per_frame);
             }
             software.sort_by(|left, right| left.partial_cmp(right).unwrap());
             let software_median = software[SAMPLES / 2];
-            let (vaapi_median, vaapi_threads) = {
-                let probe = sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), None);
-                if !probe.1 {
-                    (None, probe.2)
-                } else {
-                    for _ in 0..WARMUP {
-                        sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), None);
-                    }
-                    let mut samples = Vec::with_capacity(SAMPLES);
-                    let mut threads = probe.2;
-                    for _ in 0..SAMPLES {
-                        let (per_frame, hardware, thread_count, count) =
-                            sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), None);
-                        assert!(hardware);
-                        assert_eq!(count, frames);
-                        threads = thread_count;
-                        samples.push(per_frame);
-                    }
-                    samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
-                    (Some(samples[SAMPLES / 2]), threads)
-                }
-            };
-            match vaapi_median {
-                Some(vaapi) => println!(
-                    "{label} {width}x{height} frames={frames} software_threads={software_threads} software_median_ms={software_median:.3} vaapi_threads={vaapi_threads} vaapi_median_ms={vaapi:.3} software_over_vaapi={:.2}x n={SAMPLES}",
-                    software_median / vaapi
-                ),
-                None => println!(
-                    "{label} {width}x{height} frames={frames} software_threads={software_threads} software_median_ms={software_median:.3} vaapi=unavailable fallback_threads={vaapi_threads} n={SAMPLES}"
-                ),
+            let node_label = node.as_deref().unwrap_or("none");
+            let probe = sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI));
+            if !vaapi_run(probe.1, probe.3, probe.4) {
+                assert_eq!(probe.1, 0, "partial VAAPI downloads");
+                println!(
+                    "{label} {width}x{height} frames={frames} software_threads={software_threads} software_median_ms={software_median:.3} resolved_node={node_label} downloads=0 vaapi=unavailable fallback_threads={} n={SAMPLES}",
+                    probe.2
+                );
+                continue;
             }
+            for _ in 0..WARMUP {
+                let again = sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI));
+                assert!(vaapi_run(again.1, again.3, again.4));
+            }
+            let mut samples = Vec::with_capacity(SAMPLES);
+            let mut vaapi_threads = probe.2;
+            let mut downloads = probe.1;
+            for _ in 0..SAMPLES {
+                let (per_frame, download_count, thread_count, count, failed) =
+                    sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI));
+                assert!(vaapi_run(download_count, count, failed));
+                vaapi_threads = thread_count;
+                downloads = download_count;
+                samples.push(per_frame);
+            }
+            samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+            let vaapi = samples[SAMPLES / 2];
+            println!(
+                "{label} {width}x{height} frames={frames} software_threads={software_threads} software_median_ms={software_median:.3} resolved_node={node_label} downloads={downloads} vaapi_threads={vaapi_threads} vaapi_median_ms={vaapi:.3} software_over_vaapi={:.2}x n={SAMPLES}",
+                software_median / vaapi
+            );
         }
     }
 }

@@ -610,7 +610,7 @@ fn restart_for_exact_frame(
 }
 
 fn first_frame(
-    frames: &mut impl Iterator<Item = Result<frame::Video, ffmpeg::Error>>,
+    frames: &mut impl Iterator<Item = Result<frame::Video, cap_video_decode::FrameError>>,
     managed: Option<&Arc<ManagedVideoControl>>,
 ) -> Result<Option<frame::Video>, ManagedVideoError> {
     let Some(control) = managed else {
@@ -628,6 +628,9 @@ fn first_frame(
     }
     match frame {
         Some(Ok(frame)) => Ok(Some(frame)),
+        // A failed download is not a broken bitstream. Returning no picture
+        // lets the caller reopen in software before the control is failed.
+        Some(Err(error)) if error.is_hardware_transfer() => Ok(None),
         Some(Err(error)) => Err(control.fail(ManagedVideoError::Decode(error.to_string()))),
         None => Ok(None),
     }
@@ -640,6 +643,34 @@ fn linux_decode_device(value: Option<&str>) -> Option<ffmpeg::sys::AVHWDeviceTyp
         Some("vaapi") => Some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI),
         _ => None,
     }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn linux_hw_device(input: &DecoderInput) -> Option<ffmpeg::sys::AVHWDeviceType> {
+    let configured = linux_decode_device(std::env::var("CAP_LINUX_HW_DECODE").ok().as_deref());
+    if configured.is_some() {
+        return configured;
+    }
+    scripted_hardware_device(input)
+}
+
+#[cfg(all(test, not(any(target_os = "windows", target_os = "macos"))))]
+fn scripted_hardware_device(input: &DecoderInput) -> Option<ffmpeg::sys::AVHWDeviceType> {
+    scripted_test_requests_hardware(input)
+        .then_some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)
+}
+
+#[cfg(all(not(test), not(any(target_os = "windows", target_os = "macos"))))]
+fn scripted_hardware_device(_input: &DecoderInput) -> Option<ffmpeg::sys::AVHWDeviceType> {
+    None
+}
+
+#[cfg(all(test, not(any(target_os = "windows", target_os = "macos"))))]
+fn scripted_test_requests_hardware(input: &DecoderInput) -> bool {
+    let DecoderInput::Ordinary(path) = input else {
+        return false;
+    };
+    cap_video_decode::scripted::hardware_requested(path)
 }
 
 pub struct FfmpegDecoder;
@@ -776,7 +807,7 @@ impl FfmpegDecoder {
                 // downloads NV12 from a render node into the CPU path. Unset
                 // stays on software, so a missing device or driver cannot
                 // change playback.
-                linux_decode_device(std::env::var("CAP_LINUX_HW_DECODE").ok().as_deref())
+                linux_hw_device(&input)
             }
         } else {
             None
@@ -828,6 +859,7 @@ impl FfmpegDecoder {
         // The reader skipped a picture it could not decode since its last
         // reset, so frames after it may be missing until the next keyframe.
         let mut decode_error = false;
+        let mut hardware_transfer_recovered = false;
 
         let last_sent_frame = Rc::new(RefCell::new(None::<OutputFrame>));
         let first_ever_frame = Rc::new(RefCell::new(None::<OutputFrame>));
@@ -1543,6 +1575,35 @@ impl FfmpegDecoder {
                                         prev_vended = None;
                                     }
                                 }
+                                Some(Err(error))
+                                    if error.is_hardware_transfer()
+                                        && hardware
+                                        && !hardware_transfer_recovered =>
+                                {
+                                    hardware_transfer_recovered = true;
+                                    let time = anchor
+                                        .map(|frame| frame as f32 / fps as f32)
+                                        .unwrap_or(0.0);
+                                    let restart = restart_for_exact_frame(
+                                        name,
+                                        &input,
+                                        managed.as_ref(),
+                                        &mut this,
+                                        &mut hardware,
+                                        time,
+                                    );
+                                    frames = this.frames();
+                                    cache.clear();
+                                    prev_vended = None;
+                                    reader_at = None;
+                                    if restart.is_ok() {
+                                        decode_error = false;
+                                        readahead_exhausted = false;
+                                    } else {
+                                        decode_error = true;
+                                        readahead_exhausted = true;
+                                    }
+                                }
                                 Some(Err(_)) => {
                                     // Nothing after a failed picture is read
                                     // ahead: an export decodes it again first.
@@ -1797,6 +1858,39 @@ impl FfmpegDecoder {
                 let mut hold_candidate: Option<(u32, CachedFrame)> = None;
 
                 while let Some(frame) = frames.next() {
+                    if matches!(&frame, Err(error) if error.is_hardware_transfer())
+                        && hardware
+                        && !hardware_transfer_recovered
+                    {
+                        hardware_transfer_recovered = true;
+                        let restart = restart_for_exact_frame(
+                            name,
+                            &input,
+                            managed.as_ref(),
+                            &mut this,
+                            &mut hardware,
+                            requested_time,
+                        );
+                        frames = this.frames();
+                        readahead_exhausted = false;
+                        *last_sent_frame.borrow_mut() = None;
+                        cache.clear();
+                        prev_vended = None;
+                        reader_at = None;
+                        hold_candidate = None;
+                        match restart {
+                            Ok(()) => {
+                                decode_error = false;
+                                continue;
+                            }
+                            Err(error) => tracing::error!(
+                                name,
+                                requested_frame,
+                                %error,
+                                "Video decoder could not reopen in software"
+                            ),
+                        }
+                    }
                     if let Some(control) = &managed {
                         if control.is_cancelled() {
                             control.fail(ManagedVideoError::Cancelled);
@@ -2443,7 +2537,9 @@ mod managed_frame_tests {
         let pulls = Cell::new(0);
         let mut frames = std::iter::from_fn(|| {
             pulls.set(pulls.get() + 1);
-            Some(Err(ffmpeg::Error::InvalidData))
+            Some(Err(cap_video_decode::FrameError::Decode(
+                ffmpeg::Error::InvalidData,
+            )))
         });
         assert!(matches!(
             first_frame(&mut frames, Some(&control)),
@@ -2456,7 +2552,13 @@ mod managed_frame_tests {
 
     #[test]
     fn ordinary_first_frame_still_skips_recoverable_errors() {
-        let mut frames = [Err(ffmpeg::Error::InvalidData), Ok(frame::Video::empty())].into_iter();
+        let mut frames = [
+            Err(cap_video_decode::FrameError::Decode(
+                ffmpeg::Error::InvalidData,
+            )),
+            Ok(frame::Video::empty()),
+        ]
+        .into_iter();
         assert!(first_frame(&mut frames, None).unwrap().is_some());
         assert!(frames.next().is_none());
     }
@@ -2472,5 +2574,13 @@ mod managed_frame_tests {
             first_frame(&mut frames, Some(&control)),
             Err(ManagedVideoError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn managed_first_frame_keeps_a_hardware_transfer_recoverable() {
+        let control = ManagedVideoControl::new();
+        let mut frames = [Err(cap_video_decode::FrameError::HardwareTransfer)].into_iter();
+        assert!(first_frame(&mut frames, Some(&control)).unwrap().is_none());
+        assert!(control.terminal().is_none());
     }
 }
