@@ -35,7 +35,7 @@
 
 ## Current Status
 
-**Last Updated**: 2026-11-24
+**Last Updated**: 2026-12-04
 
 ### Performance Summary
 
@@ -77,7 +77,7 @@
 - [ ] **Test fragmented mode** - Run playback tests on fragmented recordings
 - [ ] **Investigate display decoder init time** - 337ms may be optimizable
 - [ ] **Fewer software decode threads during playback (Windows, Linux)** - Frame threading costs about 35% more CPU than one thread for the same frames (see the 2026-11-24 session); needs slow CPUs, 4K sources, seeks and export checked before any change
-- [ ] **Show the Windows and Linux preview without a readback** - About 18% of playback CPU is memory copies (plane uploads, the readback, the window's upload)
+- [ ] **Show the Windows and Linux preview without a readback** - Windows editor presentation was investigated on 2026-12-04 and not implemented (see that session). GPUI's Windows renderer is a private D3D11 device and the editor renderer is a separate DX12 device, so a shared texture is only safe when both are hardware on the same adapter. WARP stays on the image path. Linux is unchanged. The 18% figure is every memory copy, including plane uploads.
 - [ ] **Even frame cadence on 120 Hz displays** - About 5% of playback frames are shown for three refreshes instead of two on a 120 Hz display, before and after #4508; the engine clock would have to follow the display's refresh
 - [ ] **Hardware decode for the Windows and Linux editor** - The largest remaining cost; Linux NVDEC with frames copied to system memory raised memory by about 1 GB, and Windows preview decode is pinned to software for sync
 
@@ -913,6 +913,53 @@ A later session ran main, the branch before the wait change and the branch with 
 - The settled paused frame is byte-identical. A screen capture of the paused editor is identical on Windows; on Linux 144 preview pixels differ by 1 of 255 in a channel, because the scaled-down frame is now sampled from a texture of its own size.
 
 **Stopping point**: Once pacing starts, frames are painted one refresh later for the rest of that playback. The decode, copy and 120 Hz cadence items are in Next Steps; none was changed here.
+
+---
+
+### Session 2026-12-04 (Windows editor preview without a CPU readback: design only)
+
+**Goal**: Present the Windows editor preview without `PendingReadback::wait` copying each frame into a `Vec` for `StreamingImage`. macOS already paints an IOSurface and skips that readback. Implement only a path that is clean and safe. Do not pipeline the existing readback (open PR #3585).
+
+**Decision**: Not implemented. No code change in the renderer or the window. This machine is Linux and has no D3D11 or D3D12 device, so a shared-texture path could not be compiled, run, or timed. No speedup is claimed.
+
+**What the Windows preview does today**:
+
+1. The editor renderer builds its own wgpu device. On Windows that instance is DX12 only (`create_wgpu_instance_sync`, `Backends::DX12`) and prefers `PowerPreference::HighPerformance`.
+2. The composited frame is a session texture in `Rgba8Unorm` (`RenderSession`, `session_texture_usage`).
+3. `PendingReadback::wait` waits for that submission, maps the readback buffer, and `extend_from_slice`s the padded rows into a `Vec`.
+4. `app_windows.rs` hands the window `ArrivingFrame::Rgba` unless `preview_as_image` is set. That is Windows and `draws_on_cpu` (WARP or "Microsoft Basic Render Driver"). On that path the frame becomes a `RenderImage` instead of a stream (#4672: the streamed preview was slower than images when the window draws on the CPU).
+5. Otherwise `stream_frame` moves those bytes into one `StreamingImage` (`StreamingImageFormat::Rgba8`) when the window accepts the frame (#4509).
+6. Cap's GPUI patch `apps/desktop-gpui/patches/zed-streaming-image.patch` stores an Rgba8 stream as a D3D11 texture in `DXGI_FORMAT_R8G8B8A8_UNORM` and fills it with `UpdateSubresource`. `polychrome_sprite_fragment` samples that texture and does not swap channels. DXGI already returns red in `.r` for both `R8G8B8A8_UNORM` and `B8G8R8A8_UNORM`.
+7. macOS renders into a BGRA IOSurface (`RgbaToBgraSurfaceConverter`) and `paint_surface` draws the `CVPixelBuffer`. GPUI's Windows `DirectXRenderer::draw_surfaces` ignores `PaintSurface` and returns. There is no Windows equivalent of the macOS surface primitive.
+
+**Why rendering into GPUI's device is not a small change**:
+
+- `crates/gpui_windows/src/directx_devices.rs` (wingleeio/zed `5d1f83d9`, plus Cap's patches from `scripts/prepare-gpui-dependency.sh`) creates an `ID3D11Device` with `D3D11CreateDevice` on the first DXGI adapter that succeeds. The device, context, and atlas are private to `DirectXRenderer`. `GpuSpecs` exposes `device_name`, driver strings, and `is_software_emulated`. It does not expose the adapter LUID or the device.
+- The compositor, export, thumbnails, and the preparing preview are wgpu on that DX12 device and still need a CPU readback. Moving only the preview onto GPUI's D3D11 device would mean a second implementation of the compositor, or a wgpu backend Cap does not use. The vendored HAL can wrap a raw D3D12 resource (`wgpu_hal::dx12::Device::texture_from_raw` plus `create_texture_from_hal`). It cannot adopt GPUI's D3D11 device.
+- `crates/rendering/src/d3d_texture.rs` already opens a D3D11 NT handle on the renderer's D3D12 device, for decoder planes. The imported usage is `TEXTURE_BINDING | COPY_SRC` only. Those textures are not render targets, and the D3D11 device that created them is the decoder's device, not GPUI's.
+
+**Design, if a later change is made on a Windows GPU**:
+
+Keep today's readback whenever the two devices are not the same hardware adapter. Keep `preview_as_image` for WARP. Never create a shared texture on a software adapter.
+
+1. **Same adapter, or fall back.** Compare DXGI adapter LUIDs. GPUI's LUID has to be added to `GpuSpecs` (a GPUI patch). The renderer's LUID comes from the DX12 adapter. `AdapterInfo` in this tree has no bus id (see the comment on `other_wgpu_adapters`). Matching `device_name` is not enough when two cards share a name. A mismatch, a missing LUID, or either side software uses `ArrivingFrame::Rgba` as today. Hybrid graphics (the Intel iGPU plus a discrete GPU) often pick different adapters: GPUI takes the first adapter that creates a D3D11 device, and the renderer asks for high performance.
+2. **One shared texture, R8G8B8A8, no BGRA pass.** Create it with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, the flag `d3d_texture.rs` and `frame-converter` already use, in `DXGI_FORMAT_R8G8B8A8_UNORM`. That is the session format and the format the Rgba8 stream already samples. A BGRA conversion exists on macOS because the IOSurface preview is BGRA. It is not required for this Windows shader.
+3. **Who allocates it.** Allocate on GPUI's D3D11 device so the shader-resource view dies with that device, including `handle_device_lost` (Cap's `zed-device-lost.patch` already drops stream textures there). Open the NT handle on the renderer with the existing `OpenSharedHandle` path. Widen the imported usage with `COPY_DST` and copy the session texture into the shared texture on the DX12 queue. Rendering the compositor directly into the shared texture also works, and it ties the window's texture lifetime to the session. The copy leaves export and thumbnail readback on the session texture.
+4. **Ring and sync.** Two or three textures, as the macOS surface ring does, so the window can sample one while the renderer writes the next. After `queue.submit`, signal a shared `ID3D12Fence` on the HAL present queue (`raw_queue`) and have the D3D11 immediate context wait on the paired `ID3D11Fence` before the sprite draw. The cross-API state must be `COMMON` before that signal. wgpu tracks the imported texture and will not see the D3D11 read. Leaving the resource in `COPY_DEST` makes the sample undefined. A keyed mutex taken on the renderer thread and released on the UI thread deadlocks when a frame is dropped. Do not use one. A CPU wait on the submission, the same shape as `PendingSurface::wait`, also removes the memcpy and `UpdateSubresource` and is easier to reason about. It still blocks the renderer thread, which is what the readback wait does now.
+5. **GPUI primitive.** `StreamingImage` only holds CPU bytes. Add a paint entry that inserts the same polychrome sprite the stream uses, bound to the opened R8G8B8A8 view. Do not route this through `paint_surface` or `draw_surfaces`. On device lost, drop the view and the handle and take the readback path until a new share succeeds.
+6. **What stays on the readback.** Thumbnails, GIF and MOV export, the preparing preview, the screenshot editor, and the WARP image path. PR #3585 only overlaps the existing readback (and a GPU BGRA readback) with the next frame. It is not this change, and this design does not copy it.
+
+**Correctness risks that blocked the implementation**:
+
+- Wrong resource state or a missing fence shows a torn or black preview, or a frame from the wrong slot.
+- A shared handle opened against the other GPU fails, and a fallback that is not tested looks like a stuck preview.
+- Device lost on either device invalidates the handle. The editor has to paint the next frame from the readback or a new share.
+- WARP must not enter this path. `preview_as_image` stays the gate from #4672.
+- Paused-frame pixels have to match the readback path. The check is a one-off map in a test, not a map on the playback path.
+
+**Measured**: nothing. No Windows build and no GPU timing were run. The 18% playback-CPU figure from 2026-11-24 is a Linux profile of all copies (plane uploads, the readback, and the window upload together): about 11 to 12% on the render worker and about 6.5% on the main thread for the window upload. An estimate, not a measurement of this design: dropping the readback copy and the window upload would remove that 6.5% plus whatever share of the 11 to 12% is the readback, and would leave plane uploads in place. Do not treat that as a speedup.
+
+**Recommend**: do not land an implementation until a Windows machine can show the paused frame matching the readback, playback CPU against the current stream, the WARP image path unchanged, device lost recovering, and a hybrid GPU falling back. The AMD 780M laptop is the single-GPU case. A hybrid Windows GPU is the fallback case. The Intel UHD 620 plus MX150 machine in the job is Linux, so it does not exercise this D3D11/D3D12 share.
 
 ---
 
