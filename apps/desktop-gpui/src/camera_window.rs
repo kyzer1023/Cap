@@ -1164,7 +1164,7 @@ struct CameraPreviewView {
     #[cfg(target_os = "macos")]
     latest_frame: Option<core_video::pixel_buffer::CVPixelBuffer>,
     #[cfg(not(target_os = "macos"))]
-    latest_frame: Option<Arc<gpui::RenderImage>>,
+    latest_frame: Option<gpui::StreamingImage>,
     frame_dims: Option<(usize, usize)>,
     retained: Option<Arc<gpui::RenderImage>>,
     retained_dims: Option<(usize, usize)>,
@@ -1348,18 +1348,17 @@ impl CameraPreviewView {
     #[cfg(not(target_os = "macos"))]
     fn set_frame(
         &mut self,
-        frame: Arc<gpui::RenderImage>,
+        frame: gpui::StreamingImage,
         dims: (usize, usize),
         cx: &mut Context<Self>,
-    ) -> Option<Arc<gpui::RenderImage>> {
-        let previous = self.latest_frame.replace(frame);
+    ) {
+        self.latest_frame = Some(frame);
         self.frame_dims = Some(dims);
         self.frame_revision = Some(self.selection_revision);
         if self.retained.is_some() && self.reveal_started.is_none() {
             self.reveal_started = Some(Instant::now());
         }
         cx.notify();
-        previous
     }
 
     fn set_chrome(&mut self, radius: f32, size: f32, cx: &mut Context<Self>) {
@@ -1394,8 +1393,8 @@ impl Render for CameraPreviewView {
                 self.latest_frame = None;
             }
             #[cfg(not(target_os = "macos"))]
-            if let Some(image) = self.latest_frame.take() {
-                let _ = window.drop_image(image);
+            {
+                self.latest_frame = None;
             }
             self.frame_dims = None;
             self.frame_revision = None;
@@ -1526,13 +1525,31 @@ impl Render for CameraPreviewView {
         }
 
         #[cfg(not(target_os = "macos"))]
-        if let Some(image) = self.latest_frame.clone() {
+        if let Some(stream) = self.latest_frame.clone() {
             self.paints.fetch_add(1, Ordering::Relaxed);
+            let frame_dims = self.frame_dims;
             container = container.child(
-                gpui::img(image)
-                    .size_full()
-                    .rounded(px(radius))
-                    .object_fit(gpui::ObjectFit::Cover),
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let Some((width, height)) = frame_dims else {
+                            return;
+                        };
+                        let frame_size = gpui::size(
+                            gpui::DevicePixels(width as i32),
+                            gpui::DevicePixels(height as i32),
+                        );
+                        let fitted = gpui::ObjectFit::Cover.get_bounds(bounds, frame_size);
+                        let _ = window.paint_streaming_image_fitted(
+                            bounds,
+                            fitted,
+                            gpui::Corners::all(px(radius)).clamp_radii_for_quad_size(bounds.size),
+                            &stream,
+                            false,
+                        );
+                    },
+                )
+                .size_full(),
             );
         }
 
@@ -1642,9 +1659,28 @@ impl Render for CameraPreviewView {
 }
 
 #[cfg(not(target_os = "macos"))]
+fn snapshot_stream(stream: &gpui::StreamingImage) -> Option<Arc<gpui::RenderImage>> {
+    let frame = stream.current()?;
+    let width = usize::try_from(frame.size().width.0).ok()?;
+    let height = usize::try_from(frame.size().height.0).ok()?;
+    let row_bytes = width.checked_mul(4)?;
+    let pixels = cap_gpui_kernels::frame::copy_rows(
+        frame.bytes(),
+        row_bytes,
+        frame.stride(),
+        height,
+        false,
+    )?;
+    let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
+    Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+        image::Frame::new(image)
+    ])))
+}
+
+#[cfg(not(target_os = "macos"))]
 pub struct CameraPreviewFrame {
     pub timestamp: cap_timestamp::Timestamp,
-    pub image: Arc<gpui::RenderImage>,
+    pub stream: gpui::StreamingImage,
     pub dims: (usize, usize),
 }
 
@@ -1944,7 +1980,7 @@ impl CameraWindow {
             .flatten();
         #[cfg(not(target_os = "macos"))]
         let image = (preview.frame_revision == Some(preview.selection_revision))
-            .then(|| preview.latest_frame.clone())
+            .then(|| preview.latest_frame.as_ref().and_then(snapshot_stream))
             .flatten();
         let Some((image, captured_at)) = image
             .map(|image| (image, Instant::now()))
@@ -2142,11 +2178,6 @@ impl CameraWindow {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
-    pub fn preview_image(&self, cx: &gpui::App) -> Option<Arc<gpui::RenderImage>> {
-        self.preview.read(cx).latest_frame.clone()
-    }
-
     /// Called by the feed pump for every camera frame. Only the preview child
     /// is notified, so the cached toolbar chrome is reused; `refresh` is
     /// reserved for the first frame, where an inactive window may need the
@@ -2201,12 +2232,12 @@ impl CameraWindow {
             let first_frame = self.frame_dims.is_none();
             let dims_changed = self.frame_dims != Some(frame.dims);
             self.frame_dims = Some(frame.dims);
-            let previous = self.preview.update(cx, |preview, cx| {
-                preview.set_frame(frame.image, frame.dims, cx)
+            // The same StreamingImage is updated in place. gpui writes the new
+            // frame over that texture at draw time, so the bubble keeps showing
+            // the previous upload until the new one is in place.
+            self.preview.update(cx, |preview, cx| {
+                preview.set_frame(frame.stream, frame.dims, cx)
             });
-            if let Some(previous) = previous {
-                let _ = window.drop_image(previous);
-            }
             if dims_changed {
                 self.apply_window_size(window, cx);
                 cx.notify();
@@ -3966,5 +3997,35 @@ mod retained_preview_tests {
     fn retained_preview_rejects_non_bgra_surfaces() {
         let buffer = CVPixelBuffer::new(kCVPixelFormatType_32ARGB, 32, 16, None).unwrap();
         assert!(snapshot_preview(&buffer).is_none());
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod stream_preview_tests {
+    use super::snapshot_stream;
+
+    #[test]
+    fn parked_preview_keeps_its_pixels_after_the_stream_moves_on() {
+        let stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Bgra8);
+        let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        stream
+            .set_frame(
+                gpui::size(gpui::DevicePixels(2), gpui::DevicePixels(1)),
+                8,
+                pixels.clone(),
+            )
+            .unwrap();
+        let image = snapshot_stream(&stream).unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), pixels.as_slice());
+
+        stream
+            .set_frame(
+                gpui::size(gpui::DevicePixels(2), gpui::DevicePixels(1)),
+                8,
+                vec![9, 9, 9, 9, 8, 8, 8, 8],
+            )
+            .unwrap();
+        assert_eq!(image.as_bytes(0).unwrap(), pixels.as_slice());
+        assert_eq!(stream.current().unwrap().bytes(), &[9, 9, 9, 9, 8, 8, 8, 8]);
     }
 }

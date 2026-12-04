@@ -187,21 +187,38 @@ pub fn copy_rows(
     rows: usize,
     mirrored: bool,
 ) -> Option<Vec<u8>> {
-    if stride < row_bytes || data.len() < rows.checked_mul(stride)? {
-        return None;
+    let mut pixels = Vec::new();
+    copy_rows_into(data, row_bytes, stride, rows, mirrored, &mut pixels).then_some(pixels)
+}
+
+pub fn copy_rows_into(
+    data: &[u8],
+    row_bytes: usize,
+    stride: usize,
+    rows: usize,
+    mirrored: bool,
+    pixels: &mut Vec<u8>,
+) -> bool {
+    let Some(plane_bytes) = rows.checked_mul(stride) else {
+        return false;
+    };
+    if stride < row_bytes || data.len() < plane_bytes {
+        return false;
     }
-    let output_len = rows.checked_mul(row_bytes)?;
+    let Some(output_len) = rows.checked_mul(row_bytes) else {
+        return false;
+    };
+    pixels.clear();
     if output_len == 0 {
-        return Some(Vec::new());
+        return true;
     }
+    pixels.reserve(output_len);
     if !mirrored {
-        let mut pixels = Vec::with_capacity(output_len);
         for input in data.chunks(stride).take(rows) {
             pixels.extend_from_slice(&input[..row_bytes]);
         }
-        return Some(pixels);
+        return pixels.len() == output_len;
     }
-    let mut pixels = Vec::with_capacity(output_len);
     let spare = &mut pixels.spare_capacity_mut()[..output_len];
     for (input, output) in data.chunks(stride).zip(spare.chunks_exact_mut(row_bytes)) {
         let (target, padding) = output.as_chunks_mut::<4>();
@@ -215,7 +232,7 @@ pub fn copy_rows(
     }
     // SAFETY: every row writes all row_bytes of its chunk, so all output_len bytes are initialized.
     unsafe { pixels.set_len(output_len) };
-    Some(pixels)
+    true
 }
 
 pub fn downsample_nearest(
@@ -571,6 +588,23 @@ mod tests {
         );
         assert_eq!(copy_rows(&PADDED, 8, 6, 2, false), None);
         assert_eq!(copy_rows(&PADDED, 8, 10, 3, false), None);
+    }
+
+    #[test]
+    fn copy_rows_into_reuses_its_buffer() {
+        let mut pixels = Vec::with_capacity(64);
+        assert!(copy_rows_into(&PADDED, 8, 10, 2, false, &mut pixels));
+        let ptr = pixels.as_ptr();
+        let capacity = pixels.capacity();
+        assert!(copy_rows_into(&PADDED, 8, 10, 2, true, &mut pixels));
+        assert_eq!(pixels.as_ptr(), ptr);
+        assert_eq!(pixels.capacity(), capacity);
+        assert_eq!(
+            pixels,
+            vec![5, 6, 7, 8, 1, 2, 3, 4, 13, 14, 15, 16, 9, 10, 11, 12]
+        );
+        assert!(!copy_rows_into(&PADDED, 8, 6, 2, false, &mut pixels));
+        assert_eq!(pixels.as_ptr(), ptr);
     }
 
     fn zeroed_copy_rows(

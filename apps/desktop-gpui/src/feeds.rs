@@ -476,6 +476,8 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
     let mut processor = None;
     let mut previous_blur = 0;
     let mut blur_failed = false;
+    let preview_stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Bgra8);
+    let mut preview_pixels = Vec::new();
     #[cfg(target_os = "linux")]
     let mut recording: Option<RecordingCameraWorker> = None;
     loop {
@@ -611,9 +613,13 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
             continue;
         }
         let max_dims = blur_mode.map(|_| crate::camera_blur_portable::MAX_DIMS);
-        let Some((mut image, dims)) =
-            camera_preview_image(&frame.inner, &mut scaler, requested_mirror, max_dims)
-        else {
+        let Some(dims) = camera_preview_pixels(
+            &frame.inner,
+            &mut scaler,
+            requested_mirror,
+            max_dims,
+            &mut preview_pixels,
+        ) else {
             #[cfg(target_os = "linux")]
             if !published_yuyv && let Some(recording) = &recording {
                 recording
@@ -626,6 +632,7 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
         let mut applied_mask = None;
         #[cfg(target_os = "linux")]
         let mut effects_ready = requested_blur == 0;
+        let mut shown = None;
         if let Some(mode) = blur_mode
             && !blur_failed
         {
@@ -648,22 +655,26 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
                 }
             }
             if let Some(worker) = processor.as_mut() {
+                let Some(source) = preview_render_image(std::mem::take(&mut preview_pixels), dims)
+                else {
+                    continue;
+                };
                 #[cfg(target_os = "linux")]
                 let require_verified_output = recording.is_some();
                 #[cfg(not(target_os = "linux"))]
                 let require_verified_output = false;
                 let processed = if require_verified_output {
                     worker
-                        .process_with_status(&image, dims, mode)
+                        .process_with_status(&source, dims, mode)
                         .map(|(image, status)| (image, Some(status)))
                 } else {
                     worker
-                        .process(&image, dims, mode)
+                        .process(&source, dims, mode)
                         .map(|image| (image, None))
                 };
                 match processed {
                     Ok((blurred, status)) => {
-                        image = blurred;
+                        shown = Some(blurred);
                         #[cfg(not(target_os = "linux"))]
                         drop(status);
                         #[cfg(target_os = "linux")]
@@ -694,6 +705,7 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
                         tracing::warn!("camera blur preview stopped: {error:#}");
                         processor = None;
                         blur_failed = true;
+                        shown = Some(source);
                         #[cfg(target_os = "linux")]
                         if let Some(recording) = &recording {
                             recording
@@ -709,11 +721,42 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
             && effects_ready
             && let Some(recording) = &recording
         {
+            let image = if let Some(image) = shown.clone() {
+                image
+            } else {
+                match preview_render_image(preview_pixels.clone(), dims) {
+                    Some(image) => image,
+                    None => {
+                        recording
+                            .publisher
+                            .fail("Camera frame conversion failed".to_string());
+                        continue;
+                    }
+                }
+            };
             recording.publish(&image, dims, frame.timestamp, applied_mask);
         }
         if active.load(Ordering::Acquire) {
+            let uploaded = if let Some(image) = &shown {
+                match image.as_bytes(0) {
+                    Some(bytes) => stream_camera_preview_bytes(
+                        &preview_stream,
+                        dims,
+                        bytes,
+                        &mut preview_pixels,
+                    )
+                    .is_some(),
+                    None => false,
+                }
+            } else {
+                let pixels = std::mem::take(&mut preview_pixels);
+                stream_camera_preview(&preview_stream, dims, pixels, &mut preview_pixels).is_some()
+            };
+            if !uploaded {
+                continue;
+            }
             match preview_tx.try_send(crate::camera_window::CameraPreviewFrame {
-                image,
+                stream: preview_stream.clone(),
                 dims,
                 timestamp: frame.timestamp,
             }) {
@@ -1637,13 +1680,27 @@ impl Feeds {
     }
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
+#[cfg(test)]
 pub(crate) fn camera_preview_image(
     frame: &ffmpeg::frame::Video,
     scaler: &mut Option<ffmpeg::software::scaling::Context>,
     mirrored: bool,
     max_dims: Option<(u32, u32)>,
 ) -> Option<(Arc<gpui::RenderImage>, (usize, usize))> {
+    let mut pixels = Vec::new();
+    let dims = camera_preview_pixels(frame, scaler, mirrored, max_dims, &mut pixels)?;
+    let image = preview_render_image(pixels, dims)?;
+    Some((image, dims))
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn camera_preview_pixels(
+    frame: &ffmpeg::frame::Video,
+    scaler: &mut Option<ffmpeg::software::scaling::Context>,
+    mirrored: bool,
+    max_dims: Option<(u32, u32)>,
+    pixels: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
     let source_width = frame.width();
     let source_height = frame.height();
     let (width, height) = match max_dims {
@@ -1688,18 +1745,85 @@ pub(crate) fn camera_preview_image(
 
     let width = width as usize;
     let height = height as usize;
-    let pixels = cap_gpui_kernels::frame::copy_rows(
+    let copied = cap_gpui_kernels::frame::copy_rows_into(
         source.data(0),
         width.checked_mul(4)?,
         source.stride(0),
         height,
         mirrored,
-    )?;
-    let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
-    let image = Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+        pixels,
+    );
+    copied.then_some((width, height))
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn preview_render_image(pixels: Vec<u8>, dims: (usize, usize)) -> Option<Arc<gpui::RenderImage>> {
+    let image = image::RgbaImage::from_raw(dims.0 as u32, dims.1 as u32, pixels)?;
+    Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
         image::Frame::new(image)
-    ]));
-    Some((image, (width, height)))
+    ])))
+}
+
+/// Uploads one tightly packed BGRA preview into `stream`.
+///
+/// `spare` receives the previous frame's buffer when the stream is the only
+/// owner, so the next frame can refill it. The texture itself stays until gpui
+/// uploads this frame over it.
+#[cfg(any(not(target_os = "macos"), test))]
+fn stream_camera_preview(
+    stream: &gpui::StreamingImage,
+    dims: (usize, usize),
+    pixels: Vec<u8>,
+    spare: &mut Vec<u8>,
+) -> Option<bool> {
+    let (width, height) = dims;
+    let Some(row_bytes) = width.checked_mul(4) else {
+        *spare = pixels;
+        return None;
+    };
+    let Some(needed) = row_bytes.checked_mul(height) else {
+        *spare = pixels;
+        return None;
+    };
+    let (Ok(width_px), Ok(height_px)) = (i32::try_from(width), i32::try_from(height)) else {
+        *spare = pixels;
+        return None;
+    };
+    if pixels.len() < needed || width_px == 0 || height_px == 0 {
+        *spare = pixels;
+        return None;
+    }
+    let size = gpui::size(gpui::DevicePixels(width_px), gpui::DevicePixels(height_px));
+    match stream.set_frame(size, row_bytes, pixels) {
+        Ok(previous) => {
+            let recycled = previous.is_some();
+            if let Some(previous) = previous {
+                *spare = previous;
+            }
+            Some(recycled)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "camera preview frame could not be streamed");
+            None
+        }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn stream_camera_preview_bytes(
+    stream: &gpui::StreamingImage,
+    dims: (usize, usize),
+    bytes: &[u8],
+    spare: &mut Vec<u8>,
+) -> Option<bool> {
+    let needed = dims.0.checked_mul(4)?.checked_mul(dims.1)?;
+    if bytes.len() < needed {
+        return None;
+    }
+    let mut pixels = std::mem::take(spare);
+    pixels.clear();
+    pixels.extend_from_slice(&bytes[..needed]);
+    stream_camera_preview(stream, dims, pixels, spare)
 }
 
 /// The quietest level any meter draws: `bar_level` bottoms out at -60 dB and
@@ -2510,6 +2634,143 @@ mod tests {
         let (_, recapped) =
             camera_preview_image(&frame, &mut scaler, false, Some((16, 16))).unwrap();
         assert_eq!(recapped, (16, 8));
+    }
+
+    #[test]
+    fn camera_preview_streams_one_texture_across_mirror_and_size_changes() {
+        let stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Bgra8);
+        let id = stream.id();
+        let mut scaler = None;
+        let mut spare = Vec::new();
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::BGRA, 4, 2);
+        let stride = frame.stride(0);
+        for row in 0..2 {
+            for column in 0..4 {
+                let offset = row * stride + column * 4;
+                frame.data_mut(0)[offset..offset + 4].copy_from_slice(&[
+                    column as u8,
+                    row as u8,
+                    9,
+                    255,
+                ]);
+            }
+        }
+
+        let mut recycled = 0;
+        for (mirrored, max_dims) in [(false, None), (true, None), (false, Some((2, 2)))] {
+            let (image, image_dims) =
+                camera_preview_image(&frame, &mut scaler, mirrored, max_dims).unwrap();
+            let dims =
+                camera_preview_pixels(&frame, &mut scaler, mirrored, max_dims, &mut spare).unwrap();
+            assert_eq!(dims, image_dims);
+            let expected = image.as_bytes(0).unwrap().to_vec();
+            assert_eq!(spare, expected);
+            let pixels = std::mem::take(&mut spare);
+            let reused =
+                stream_camera_preview(&stream, dims, pixels, &mut spare).expect("frame streams");
+            if reused {
+                recycled += 1;
+            }
+            let current = stream.current().expect("stream holds the frame");
+            assert_eq!(current.bytes(), expected.as_slice());
+            assert_eq!(
+                (
+                    current.size().width.0 as usize,
+                    current.size().height.0 as usize
+                ),
+                dims
+            );
+            assert_eq!(current.stride(), dims.0 * 4);
+            assert_eq!(stream.id(), id);
+            drop(current);
+        }
+        assert!(recycled >= 1, "a later frame reused an earlier buffer");
+        assert_eq!(stream.current().unwrap().generation(), 3);
+
+        assert!(stream_camera_preview(&stream, (0, 2), vec![1, 2, 3, 4], &mut spare).is_none());
+        assert_eq!(spare, vec![1, 2, 3, 4]);
+        assert_eq!(stream.current().unwrap().generation(), 3);
+        assert_eq!(stream.format(), gpui::StreamingImageFormat::Bgra8);
+
+        let blurred = vec![8, 7, 6, 5, 4, 3, 2, 1];
+        assert!(stream_camera_preview_bytes(&stream, (2, 1), &blurred, &mut spare).is_some());
+        assert_eq!(stream.current().unwrap().bytes(), blurred.as_slice());
+        assert_eq!(stream.id(), id);
+        assert_eq!(stream.current().unwrap().generation(), 4);
+    }
+
+    #[test]
+    #[ignore = "cpu timing of the preview upload; run with --ignored --nocapture"]
+    fn benchmark_camera_preview_stream() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let width = 1280u32;
+        let height = 720u32;
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::BGRA, width, height);
+        let stride = frame.stride(0);
+        for (index, byte) in frame.data_mut(0).iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Bgra8);
+        let mut old_scaler = None;
+        let mut new_scaler = None;
+        let mut spare = Vec::new();
+        let mut old_ns = Vec::new();
+        let mut new_ns = Vec::new();
+        let mut recycled = 0u32;
+        let samples = 35;
+        let warmup = 5;
+        for sample in 0..samples {
+            let mirrored = sample % 2 == 0;
+            let old = {
+                let started = Instant::now();
+                let (image, _) = camera_preview_image(
+                    black_box(&frame),
+                    black_box(&mut old_scaler),
+                    black_box(mirrored),
+                    None,
+                )
+                .unwrap();
+                let elapsed = started.elapsed().as_nanos();
+                black_box(image.as_bytes(0).unwrap().len());
+                elapsed
+            };
+            let new = {
+                let started = Instant::now();
+                let dims = camera_preview_pixels(
+                    black_box(&frame),
+                    black_box(&mut new_scaler),
+                    black_box(mirrored),
+                    None,
+                    black_box(&mut spare),
+                )
+                .unwrap();
+                let pixels = std::mem::take(&mut spare);
+                let reused =
+                    stream_camera_preview(&stream, dims, pixels, black_box(&mut spare)).unwrap();
+                let elapsed = started.elapsed().as_nanos();
+                if reused {
+                    recycled += 1;
+                }
+                black_box(stream.current().map(|frame| frame.generation()));
+                elapsed
+            };
+            if sample >= warmup {
+                old_ns.push(old);
+                new_ns.push(new);
+            }
+        }
+        old_ns.sort_unstable();
+        new_ns.sort_unstable();
+        let median = |samples: &[u128]| samples[samples.len() / 2];
+        println!(
+            "camera-preview-stream bench width={width} height={height} stride={stride} n={} old_median_ns={} new_median_ns={} render_images={samples} stream_uploads={samples} textures=1 stream_id={} recycled_buffers={recycled}",
+            old_ns.len(),
+            median(&old_ns),
+            median(&new_ns),
+            stream.id().0,
+        );
     }
 }
 

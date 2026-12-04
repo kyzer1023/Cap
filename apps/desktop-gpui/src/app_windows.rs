@@ -4652,14 +4652,6 @@ pub fn open_camera_window(cx: &mut App) {
 pub fn close_camera_window(cx: &mut App) {
     cx.global_mut::<AppWindows>().camera_preview_hidden = false;
     if let Some(handle) = cx.global_mut::<AppWindows>().camera.take() {
-        #[cfg(not(target_os = "macos"))]
-        if let Some(previous) = handle
-            .update(cx, |view, _, cx| view.preview_image(cx))
-            .ok()
-            .flatten()
-        {
-            evict_overlay_camera_image(previous, cx);
-        }
         let park = &mut cx.global_mut::<AppWindows>().camera_park;
         park.invalidate_pending();
         park.original = None;
@@ -5455,35 +5447,9 @@ pub fn deliver_camera_frame(
     let Some(handle) = cx.global::<AppWindows>().camera else {
         return false;
     };
-    #[cfg(not(target_os = "macos"))]
-    let previous = camera_preview_is_inline(cx)
-        .then(|| {
-            handle
-                .update(cx, |view, _, cx| view.preview_image(cx))
-                .ok()
-                .flatten()
-        })
-        .flatten();
-    let delivered = handle
+    handle
         .update(cx, |view, window, cx| view.frame_arrived(frame, window, cx))
-        .is_ok();
-    #[cfg(not(target_os = "macos"))]
-    if let Some(previous) = previous {
-        evict_overlay_camera_image(previous, cx);
-    }
-    delivered
-}
-
-#[cfg(not(target_os = "macos"))]
-fn evict_overlay_camera_image(image: Arc<gpui::RenderImage>, cx: &mut App) {
-    let overlays = cx.global::<AppWindows>().overlays.clone();
-    for (_, overlay) in overlays {
-        overlay
-            .update(cx, |_, window, _| {
-                let _ = window.drop_image(image.clone());
-            })
-            .ok();
-    }
+        .is_ok()
 }
 
 // -- Editor -----------------------------------------------------------------
