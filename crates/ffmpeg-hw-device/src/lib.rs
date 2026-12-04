@@ -1,5 +1,7 @@
 use std::{
     cell::Cell,
+    ffi::{CStr, CString, c_char},
+    path::Path,
     ptr::{null, null_mut},
     sync::{
         Arc,
@@ -17,7 +19,43 @@ use ffmpeg::{
         avcodec_get_hw_config,
     },
 };
-use tracing::warn;
+use tracing::{info, warn};
+
+const VAAPI_DEFAULT_RENDER_NODE: &str = "/dev/dri/renderD128";
+
+/// Render node VAAPI should open. An explicit path wins, then
+/// `CAP_VAAPI_DEVICE`, then [`VAAPI_DEFAULT_RENDER_NODE`]. Blank values are
+/// skipped so an empty override still reaches the default node.
+pub fn resolve_vaapi_node(explicit: Option<&str>, from_env: Option<&str>) -> String {
+    [explicit, from_env]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|path| !path.is_empty())
+        .unwrap_or(VAAPI_DEFAULT_RENDER_NODE)
+        .to_string()
+}
+
+fn kernel_driver(node: &Path) -> Option<String> {
+    let name = node.file_name()?;
+    let link =
+        std::fs::read_link(Path::new("/sys/class/drm").join(name).join("device/driver")).ok()?;
+    Some(link.file_name()?.to_string_lossy().into_owned())
+}
+
+/// NVIDIA has no VAAPI driver, and vgem/vkms are virtual. `None` still allows
+/// a node that exists: sysfs may be missing, and device creation then fails
+/// into the software fallback.
+fn vaapi_kernel_driver_ok(driver: Option<&str>) -> bool {
+    let Some(driver) = driver else {
+        return true;
+    };
+    !(driver.starts_with("nvidia") || matches!(driver, "vgem" | "vkms"))
+}
+
+pub fn vaapi_node_usable(node: &Path) -> bool {
+    node.exists() && vaapi_kernel_driver_ok(kernel_driver(node).as_deref())
+}
 
 thread_local! {
     static HW_PIX_FMT: Cell<AVPixelFormat> = const { Cell::new(AVPixelFormat::AV_PIX_FMT_NONE) };
@@ -94,33 +132,74 @@ impl HwDevice {
         self.software_fallback.load(Ordering::Relaxed)
     }
 
-    pub fn get_hwframe(&self, src: &Video) -> Option<Video> {
+    /// `Ok(Some)` is a software frame downloaded from the device.
+    /// `Ok(None)` means `src` is already the frame to use: it is software, or
+    /// a CUDA surface left on the device.
+    /// `Err` means a VAAPI surface could not be downloaded. The caller must
+    /// not pass that surface to the CPU path.
+    pub fn get_hwframe(&self, src: &Video) -> Result<Option<Video>, &'static str> {
         // Linux GPU render hosts keep CUDA frames on the device; the renderer
         // copies them device-to-device instead of via system memory.
         if self.device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA && linux_gpu_frames() {
+            return Ok(None);
+        }
+        if src.format() != HW_PIX_FMT.get().into() {
+            return Ok(None);
+        }
+        if self.device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
+            // A VA surface is not a CPU frame. NV12 is what the existing
+            // wgpu path already consumes; 4:2:0 is the same path. Anything
+            // else fails the picture so playback reopens in software.
+            return download_vaapi_frame(src).map(Some);
+        }
+        Ok(transfer_frame(src, None))
+    }
+}
+
+fn finish_downloaded_frame(dst: &mut Video, src: &Video) {
+    dst.set_pts(src.pts());
+    // The transfer copies pixels only. Keep the colour tags so consumers
+    // convert hardware-decoded frames with the same matrix as software ones.
+    unsafe {
+        let (dst, src) = (&mut *dst.as_mut_ptr(), &*src.as_ptr());
+        dst.color_range = src.color_range;
+        dst.color_primaries = src.color_primaries;
+        dst.color_trc = src.color_trc;
+        dst.colorspace = src.colorspace;
+        dst.chroma_location = src.chroma_location;
+    }
+}
+
+fn transfer_frame(src: &Video, format: Option<ffmpeg::format::Pixel>) -> Option<Video> {
+    unsafe {
+        let mut sw_frame = frame::Video::empty();
+        if let Some(format) = format {
+            sw_frame.set_format(format);
+        }
+        if av_hwframe_transfer_data(sw_frame.as_mut_ptr(), src.as_ptr(), 0) < 0 {
             return None;
         }
-        unsafe {
-            if src.format() == HW_PIX_FMT.get().into() {
-                let mut sw_frame = frame::Video::empty();
+        finish_downloaded_frame(&mut sw_frame, src);
+        Some(sw_frame)
+    }
+}
 
-                if av_hwframe_transfer_data(sw_frame.as_mut_ptr(), src.as_ptr(), 0) >= 0 {
-                    sw_frame.set_pts(src.pts());
-                    // The transfer copies pixels only. Keep the colour tags so
-                    // consumers convert hardware-decoded frames with the same
-                    // matrix as software-decoded ones.
-                    let (dst, src) = (&mut *sw_frame.as_mut_ptr(), &*src.as_ptr());
-                    dst.color_range = src.color_range;
-                    dst.color_primaries = src.color_primaries;
-                    dst.color_trc = src.color_trc;
-                    dst.colorspace = src.colorspace;
-                    dst.chroma_location = src.chroma_location;
-                    return Some(sw_frame);
-                };
-            }
+fn download_vaapi_frame(src: &Video) -> Result<Video, &'static str> {
+    if let Some(frame) = transfer_frame(src, Some(ffmpeg::format::Pixel::NV12))
+        && frame.format() == ffmpeg::format::Pixel::NV12
+    {
+        return Ok(frame);
+    }
+    match transfer_frame(src, None) {
+        Some(frame)
+            if matches!(
+                frame.format(),
+                ffmpeg::format::Pixel::NV12 | ffmpeg::format::Pixel::YUV420P
+            ) =>
+        {
+            Ok(frame)
         }
-
-        None
+        _ => Err("VAAPI NV12 download failed"),
     }
 }
 
@@ -133,11 +212,25 @@ impl Drop for HwDevice {
 }
 
 pub trait CodecContextExt {
-    fn try_use_hw_device(&mut self, device_type: AVHWDeviceType) -> Result<HwDevice, &'static str>;
+    fn try_use_hw_device(&mut self, device_type: AVHWDeviceType) -> Result<HwDevice, &'static str> {
+        self.try_use_hw_device_with(device_type, None)
+    }
+
+    /// `vaapi_node` overrides [`resolve_vaapi_node`] for VAAPI. Other device
+    /// types ignore it and keep FFmpeg's default device.
+    fn try_use_hw_device_with(
+        &mut self,
+        device_type: AVHWDeviceType,
+        vaapi_node: Option<&str>,
+    ) -> Result<HwDevice, &'static str>;
 }
 
 impl CodecContextExt for codec::decoder::decoder::Decoder {
-    fn try_use_hw_device(&mut self, device_type: AVHWDeviceType) -> Result<HwDevice, &'static str> {
+    fn try_use_hw_device_with(
+        &mut self,
+        device_type: AVHWDeviceType,
+        vaapi_node: Option<&str>,
+    ) -> Result<HwDevice, &'static str> {
         let codec = self.codec().ok_or("no codec")?;
 
         unsafe {
@@ -147,6 +240,21 @@ impl CodecContextExt for codec::decoder::decoder::Decoder {
             }) else {
                 return Err("no hw config");
             };
+
+            let device_node = if device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
+                let resolved = resolve_vaapi_node(
+                    vaapi_node,
+                    std::env::var("CAP_VAAPI_DEVICE").ok().as_deref(),
+                );
+                if !vaapi_node_usable(Path::new(&resolved)) {
+                    return Err("vaapi render node unavailable");
+                }
+                info!(node = %resolved, "opening VAAPI decode device");
+                Some(CString::new(resolved).map_err(|_| "vaapi render node path")?)
+            } else {
+                None
+            };
+            let device: *const c_char = device_node.as_deref().map(CStr::as_ptr).unwrap_or(null());
 
             let mut hw_device_ctx = null_mut();
 
@@ -159,7 +267,7 @@ impl CodecContextExt for codec::decoder::decoder::Decoder {
                 av_dict_set(&mut options, c"primary_ctx".as_ptr(), c"1".as_ptr(), 0);
             }
             let created =
-                av_hwdevice_ctx_create(&mut hw_device_ctx, device_type, null(), options, 0);
+                av_hwdevice_ctx_create(&mut hw_device_ctx, device_type, device, options, 0);
             av_dict_free(&mut options);
             if created < 0 {
                 return Err("failed to create hw device context");
@@ -274,5 +382,114 @@ mod tests {
             assert!(device.is_software_fallback());
             avcodec_free_context(&mut ctx);
         }
+    }
+
+    fn hw_device_config(codec: &codec::codec::Codec, device_type: AVHWDeviceType) -> bool {
+        codec.hw_configs().any(|config| unsafe {
+            (*config).device_type == device_type
+                && (*config).methods & (AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) == 1
+        })
+    }
+
+    #[test]
+    fn mjpeg_has_no_vaapi_device_and_h264_falls_back_cleanly() {
+        ffmpeg::init().unwrap();
+        let mjpeg = ffmpeg::codec::decoder::find(ffmpeg::codec::Id::MJPEG).unwrap();
+        assert!(!hw_device_config(
+            &mjpeg,
+            AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
+        ));
+        let h264 = ffmpeg::codec::decoder::find(ffmpeg::codec::Id::H264).unwrap();
+        let mut decoder = ffmpeg::codec::Context::new_with_codec(h264)
+            .decoder()
+            .open_as(h264)
+            .unwrap()
+            .video()
+            .unwrap();
+        // This FFmpeg may be built without VAAPI hwaccels. Either way a missing
+        // render node, or a codec with no VAAPI method, must not succeed with
+        // a device we cannot download from.
+        match decoder.try_use_hw_device_with(
+            AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            Some("/dev/dri/renderD-cap-missing"),
+        ) {
+            Ok(_device) => panic!("missing render node opened a VAAPI device"),
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    "no hw config"
+                        | "vaapi render node unavailable"
+                        | "failed to create hw device context"
+                ),
+                "{error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn vaapi_render_node_defaults_to_render_d128() {
+        assert_eq!(resolve_vaapi_node(None, None), "/dev/dri/renderD128");
+        assert_eq!(
+            resolve_vaapi_node(Some("  "), Some(" \n")),
+            "/dev/dri/renderD128"
+        );
+        assert_eq!(
+            resolve_vaapi_node(None, Some("/dev/dri/renderD129")),
+            "/dev/dri/renderD129"
+        );
+        assert_eq!(
+            resolve_vaapi_node(Some("/dev/dri/renderD129"), Some("/dev/dri/renderD128")),
+            "/dev/dri/renderD129"
+        );
+    }
+
+    #[test]
+    fn vaapi_driver_rejects_nvidia_and_virtual_devices() {
+        for driver in ["i915", "xe", "amdgpu", "radeon", "nouveau"] {
+            assert!(vaapi_kernel_driver_ok(Some(driver)), "{driver}");
+        }
+        for driver in ["nvidia", "nvidia-drm", "vgem", "vkms"] {
+            assert!(!vaapi_kernel_driver_ok(Some(driver)), "{driver}");
+        }
+        assert!(vaapi_kernel_driver_ok(None));
+        assert!(!vaapi_node_usable(Path::new(
+            "/dev/dri/renderD-cap-missing"
+        )));
+    }
+
+    #[test]
+    fn software_frame_is_kept_when_the_device_is_vaapi() {
+        HW_PIX_FMT.set(AVPixelFormat::AV_PIX_FMT_VAAPI);
+        let device = HwDevice {
+            device_type: AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            ctx: null_mut(),
+            software_fallback: Arc::new(AtomicBool::new(false)),
+        };
+        let frame = frame::Video::new(ffmpeg::format::Pixel::YUV420P, 16, 16);
+        assert!(matches!(device.get_hwframe(&frame), Ok(None)));
+        HW_PIX_FMT.set(AVPixelFormat::AV_PIX_FMT_NONE);
+    }
+
+    #[test]
+    fn vaapi_surface_without_a_download_is_an_error() {
+        ffmpeg::init().unwrap();
+        HW_PIX_FMT.set(AVPixelFormat::AV_PIX_FMT_VAAPI);
+        let device = HwDevice {
+            device_type: AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            ctx: null_mut(),
+            software_fallback: Arc::new(AtomicBool::new(false)),
+        };
+        let mut frame = frame::Video::empty();
+        frame.set_format(ffmpeg::format::Pixel::VAAPI);
+        unsafe {
+            let raw = frame.as_mut_ptr();
+            (*raw).width = 64;
+            (*raw).height = 64;
+        }
+        assert!(matches!(
+            device.get_hwframe(&frame),
+            Err("VAAPI NV12 download failed")
+        ));
+        HW_PIX_FMT.set(AVPixelFormat::AV_PIX_FMT_NONE);
     }
 }

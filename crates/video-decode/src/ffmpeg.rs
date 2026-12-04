@@ -416,7 +416,7 @@ impl FFmpegDecoder {
             )
         };
 
-        Self::from_input(input, hw_device_type, get_hw_decoder_capabilities())
+        Self::from_input(input, hw_device_type, get_hw_decoder_capabilities(), None)
     }
 
     pub fn new_relocatable<'a>(
@@ -430,6 +430,7 @@ impl FFmpegDecoder {
             DecoderInput::Segmented(input),
             hw_device_type,
             get_hw_decoder_capabilities(),
+            None,
         )
     }
 
@@ -447,6 +448,7 @@ impl FFmpegDecoder {
             DecoderInput::Segmented(input),
             hw_device_type,
             get_hw_decoder_capabilities(),
+            None,
         )
     }
 
@@ -454,6 +456,7 @@ impl FFmpegDecoder {
         input: DecoderInput,
         hw_device_type: Option<AVHWDeviceType>,
         hw_caps: &HwDecoderCapabilities,
+        vaapi_node: Option<&str>,
     ) -> Result<Self, String> {
         let input_stream = input
             .input()
@@ -521,7 +524,7 @@ impl FFmpegDecoder {
                         start_time,
                     });
                 }
-                match decoder.try_use_hw_device(hw_device_type) {
+                match decoder.try_use_hw_device_with(hw_device_type, vaapi_node) {
                     Ok(device) => {
                         info!(
                             "Using hardware acceleration for {width}x{height} video (device: {:?})",
@@ -637,10 +640,14 @@ impl<'a> Iterator for FramesIter<'a> {
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
                     return match &self.hw_device {
-                        Some(hw_device) => {
-                            let hw_result = hw_device.get_hwframe(&frame);
-                            Some(Ok(hw_result.unwrap_or(frame)))
-                        }
+                        Some(hw_device) => match hw_device.get_hwframe(&frame) {
+                            Ok(Some(downloaded)) => Some(Ok(downloaded)),
+                            Ok(None) => Some(Ok(frame)),
+                            Err(error) => {
+                                warn!("hardware frame download failed: {error}");
+                                Some(Err(avutil::error::Error::External))
+                            }
+                        },
                         None => Some(Ok(frame)),
                     };
                 }
@@ -921,9 +928,13 @@ mod tests {
         // it exercises the failed hardware fallback.
         for hw_device_type in [None, Some(AVHWDeviceType::AV_HWDEVICE_TYPE_MEDIACODEC)] {
             let input = DecoderInput::Segmented(open_fragmented_input(&source).unwrap());
-            let decoder =
-                FFmpegDecoder::from_input(input, hw_device_type, &HwDecoderCapabilities::default())
-                    .unwrap();
+            let decoder = FFmpegDecoder::from_input(
+                input,
+                hw_device_type,
+                &HwDecoderCapabilities::default(),
+                None,
+            )
+            .unwrap();
             assert!(decoder.hw_device.is_none());
             let context = unsafe { &*decoder.decoder.as_ptr() };
             assert!(context.thread_count >= 2);
@@ -1208,5 +1219,274 @@ mod tests {
         let mut decoder = FFmpegDecoder::new(&path, None).unwrap();
         let frame = decoder.frames().next().unwrap().unwrap();
         assert_eq!((frame.width(), frame.height()), (width, height));
+    }
+
+    struct DecodedPicture {
+        format: avformat::Pixel,
+        pts: Option<i64>,
+        width: u32,
+        height: u32,
+        packed: Vec<u8>,
+        y: Vec<u8>,
+    }
+
+    fn plane_rows(frame: &avframe::Video, plane: usize) -> Vec<u8> {
+        let width = frame.plane_width(plane) as usize;
+        let height = frame.plane_height(plane) as usize;
+        let stride = frame.stride(plane);
+        frame
+            .data(plane)
+            .chunks(stride)
+            .take(height)
+            .flat_map(|row| row.iter().take(width).copied())
+            .collect()
+    }
+
+    fn decoded_picture(frame: &avframe::Video) -> DecodedPicture {
+        let mut packed = Vec::new();
+        for plane in 0..frame.planes() {
+            packed.extend(plane_rows(frame, plane));
+        }
+        DecodedPicture {
+            format: frame.format(),
+            pts: frame.pts(),
+            width: frame.width(),
+            height: frame.height(),
+            y: plane_rows(frame, 0),
+            packed,
+        }
+    }
+
+    fn decode_pictures(decoder: &mut FFmpegDecoder) -> Vec<DecodedPicture> {
+        decoder
+            .frames()
+            .map(|frame| decoded_picture(&frame.expect("decoded frame")))
+            .collect()
+    }
+
+    fn open_with_node(
+        path: &Path,
+        hw: Option<AVHWDeviceType>,
+        node: Option<&str>,
+    ) -> FFmpegDecoder {
+        let input =
+            DecoderInput::File(cap_enc_ffmpeg::decode_limit::open_input(path).expect("open"));
+        FFmpegDecoder::from_input(input, hw, get_hw_decoder_capabilities(), node).expect("decoder")
+    }
+
+    fn encode_libx264(path: &Path, width: u32, height: u32, count: usize) {
+        let source = format!("testsrc2=size={width}x{height}:rate=30");
+        let frames = count.to_string();
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &source,
+                "-frames:v",
+                &frames,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(path)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success(), "ffmpeg encode failed: {status}");
+    }
+
+    fn assert_software_fallback(path: &Path, node: Option<&str>, threaded: bool) {
+        let mut software = open_with_node(path, None, None);
+        let mut candidate =
+            open_with_node(path, Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), node);
+        assert!(!candidate.is_hardware_accelerated());
+        if threaded {
+            let threads = unsafe { (*candidate.decoder().as_ptr()).thread_count };
+            assert!(threads >= 2, "software fallback thread_count={threads}");
+        }
+        let expected = decode_pictures(&mut software);
+        let actual = decode_pictures(&mut candidate);
+        assert!(!expected.is_empty());
+        assert_eq!(actual.len(), expected.len());
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_eq!(got.format, want.format);
+            assert_eq!(got.pts, want.pts);
+            assert_eq!(got.width, want.width);
+            assert_eq!(got.height, want.height);
+            assert_eq!(got.packed, want.packed);
+        }
+        assert!(!candidate.is_hardware_accelerated());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vaapi_missing_device_matches_software_decode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("clip.mkv");
+        encode_libx264(&path, 320, 180, 8);
+        let fake = directory.path().join("not-a-render-node");
+        std::fs::write(&fake, b"not a drm node").unwrap();
+        assert_software_fallback(&path, Some("/dev/dri/renderD-cap-missing"), true);
+        assert_software_fallback(&path, Some(fake.to_str().expect("utf-8 path")), true);
+        let mut software = open_with_node(&path, None, None);
+        let mut candidate = FFmpegDecoder::new(&path, Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI))
+            .expect("default vaapi node");
+        let expected = decode_pictures(&mut software);
+        if candidate.is_hardware_accelerated() {
+            let frames: Vec<_> = candidate
+                .frames()
+                .map(|frame| frame.expect("vaapi frame"))
+                .collect();
+            assert_eq!(frames.len(), expected.len());
+            for (frame, want) in frames.iter().zip(&expected) {
+                assert_eq!(frame.format(), avformat::Pixel::NV12);
+                assert_eq!(frame.pts(), want.pts);
+                assert_eq!((frame.width(), frame.height()), (want.width, want.height));
+                let diff = plane_rows(frame, 0)
+                    .iter()
+                    .zip(&want.y)
+                    .map(|(got, want)| got.abs_diff(*want))
+                    .max()
+                    .unwrap_or(0);
+                assert!(diff <= 4, "VAAPI luma differs from software by {diff}");
+            }
+            assert!(candidate.is_hardware_accelerated());
+        } else {
+            let threads = unsafe { (*candidate.decoder().as_ptr()).thread_count };
+            assert!(threads >= 2, "software fallback thread_count={threads}");
+            let actual = decode_pictures(&mut candidate);
+            for (got, want) in actual.iter().zip(&expected) {
+                assert_eq!(got.packed, want.packed);
+                assert_eq!(got.format, want.format);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn codec_without_vaapi_profile_matches_software_decode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("still.avi");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=gray:s=64x64:r=30",
+                "-frames:v",
+                "2",
+                "-c:v",
+                "mjpeg",
+            ])
+            .arg(&path)
+            .status()
+            .expect("spawn ffmpeg");
+        assert!(status.success(), "ffmpeg mjpeg encode failed: {status}");
+        assert_software_fallback(&path, Some("/dev/dri/renderD-cap-missing"), false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "benchmark; cargo test -p cap-video-decode --release --lib benchmark_linux_vaapi_decode -- --ignored --nocapture"]
+    fn benchmark_linux_vaapi_decode() {
+        let cpu = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let model = cpu
+            .lines()
+            .find(|line| line.starts_with("model name"))
+            .unwrap_or("model name: unknown");
+        let cpus = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        println!("{model}");
+        println!(
+            "logical_cpus={cpus} debug_assertions={}",
+            cfg!(debug_assertions)
+        );
+        println!(
+            "default_node={} exists={}",
+            ffmpeg_hw_device::resolve_vaapi_node(None, None),
+            std::path::Path::new("/dev/dri/renderD128").exists()
+        );
+        println!("profile: cargo test --release (workspace release). warmup=3 n=15");
+
+        let directory = tempfile::tempdir().unwrap();
+        const WARMUP: usize = 3;
+        const SAMPLES: usize = 15;
+        for (label, width, height, frames) in [("1080p", 1920, 1080, 60), ("4k", 3840, 2160, 24)] {
+            let path = directory.path().join(format!("{label}.mkv"));
+            encode_libx264(&path, width, height, frames);
+            let sample = |hw, node| -> (f64, bool, i32, usize) {
+                let mut decoder = open_with_node(&path, hw, node);
+                let hardware = decoder.is_hardware_accelerated();
+                let threads = unsafe { (*decoder.decoder().as_ptr()).thread_count };
+                let start = std::time::Instant::now();
+                let mut count = 0usize;
+                for frame in decoder.frames() {
+                    let frame = frame.expect("benchmark frame");
+                    std::hint::black_box(frame.pts());
+                    count += 1;
+                }
+                let per_frame = start.elapsed().as_secs_f64() * 1000.0 / count as f64;
+                (per_frame, hardware, threads, count)
+            };
+            for _ in 0..WARMUP {
+                sample(None, None);
+            }
+            let mut software = Vec::with_capacity(SAMPLES);
+            let mut software_threads = 0;
+            for _ in 0..SAMPLES {
+                let (per_frame, hardware, threads, count) = sample(None, None);
+                assert!(!hardware);
+                assert_eq!(count, frames);
+                software_threads = threads;
+                software.push(per_frame);
+            }
+            software.sort_by(|left, right| left.partial_cmp(right).unwrap());
+            let software_median = software[SAMPLES / 2];
+            let (vaapi_median, vaapi_threads) = {
+                let probe = sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), None);
+                if !probe.1 {
+                    (None, probe.2)
+                } else {
+                    for _ in 0..WARMUP {
+                        sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), None);
+                    }
+                    let mut samples = Vec::with_capacity(SAMPLES);
+                    let mut threads = probe.2;
+                    for _ in 0..SAMPLES {
+                        let (per_frame, hardware, thread_count, count) =
+                            sample(Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI), None);
+                        assert!(hardware);
+                        assert_eq!(count, frames);
+                        threads = thread_count;
+                        samples.push(per_frame);
+                    }
+                    samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+                    (Some(samples[SAMPLES / 2]), threads)
+                }
+            };
+            match vaapi_median {
+                Some(vaapi) => println!(
+                    "{label} {width}x{height} frames={frames} software_threads={software_threads} software_median_ms={software_median:.3} vaapi_threads={vaapi_threads} vaapi_median_ms={vaapi:.3} software_over_vaapi={:.2}x n={SAMPLES}",
+                    software_median / vaapi
+                ),
+                None => println!(
+                    "{label} {width}x{height} frames={frames} software_threads={software_threads} software_median_ms={software_median:.3} vaapi=unavailable fallback_threads={vaapi_threads} n={SAMPLES}"
+                ),
+            }
+        }
     }
 }

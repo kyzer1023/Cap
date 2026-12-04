@@ -420,3 +420,20 @@ fn nv12_4k_plane_copy_benchmark() {
         mib / borrow.as_secs_f64(),
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_hardware_decode_is_opt_in() {
+    assert!(linux_decode_device(None).is_none());
+    assert!(linux_decode_device(Some("")).is_none());
+    assert!(linux_decode_device(Some("0")).is_none());
+    assert!(linux_decode_device(Some("software")).is_none());
+    assert_eq!(
+        linux_decode_device(Some("cuda")),
+        Some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA)
+    );
+    assert_eq!(
+        linux_decode_device(Some("vaapi")),
+        Some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)
+    );
+}

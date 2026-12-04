@@ -633,6 +633,15 @@ fn first_frame(
     }
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn linux_decode_device(value: Option<&str>) -> Option<ffmpeg::sys::AVHWDeviceType> {
+    match value {
+        Some("cuda") => Some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA),
+        Some("vaapi") => Some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI),
+        _ => None,
+    }
+}
+
 pub struct FfmpegDecoder;
 
 impl FfmpegDecoder {
@@ -763,11 +772,11 @@ impl FfmpegDecoder {
             }
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                // Opt-in NVDEC for Linux GPU hosts (render farm workers).
-                match std::env::var("CAP_LINUX_HW_DECODE").as_deref() {
-                    Ok("cuda") => Some(ffmpeg::sys::AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA),
-                    _ => None,
-                }
+                // Opt-in. `cuda` is NVDEC on render-farm GPU hosts. `vaapi`
+                // downloads NV12 from a render node into the CPU path. Unset
+                // stays on software, so a missing device or driver cannot
+                // change playback.
+                linux_decode_device(std::env::var("CAP_LINUX_HW_DECODE").ok().as_deref())
             }
         } else {
             None
