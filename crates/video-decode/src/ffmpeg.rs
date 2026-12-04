@@ -6,6 +6,7 @@ use ffmpeg::{
     util as avutil,
 };
 use ffmpeg_hw_device::{CodecContextExt, HwDevice};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tracing::*;
@@ -211,25 +212,29 @@ fn pixel_luma_depth(format: avformat::Pixel) -> Option<u8> {
 /// `bits_per_coded_sample` is the MP4 visual sample entry (24 for ordinary
 /// 8-bit H.264) and is not a bit depth. CUDA, D3D11VA, and VideoToolbox are
 /// not gated by this.
-pub fn bit_depth_above_8(
+fn bit_depth_above_8(
     format: avformat::Pixel,
-    parameters: &ffmpeg::ffi::AVCodecParameters,
+    codec_id: ffmpeg::ffi::AVCodecID,
+    extradata: &[u8],
 ) -> bool {
     if let Some(depth) = pixel_luma_depth(format) {
         return depth > 8;
     }
-    if parameters.extradata.is_null() || parameters.extradata_size <= 0 {
-        return false;
-    }
-    let record = unsafe {
-        std::slice::from_raw_parts(parameters.extradata, parameters.extradata_size as usize)
-    };
-    let depth = match parameters.codec_id {
-        ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264 => avc_bit_depth(record),
-        ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC => hevc_bit_depth(record),
+    let depth = match codec_id {
+        ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264 => avc_bit_depth(extradata),
+        ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC => hevc_bit_depth(extradata),
         _ => None,
     };
     depth.is_some_and(|depth| depth > 8)
+}
+
+/// The codec configuration record. `parameters` must be the struct owned by
+/// the demuxer's stream parameters, not a copy of that pointer.
+fn parameter_extradata(parameters: &ffmpeg::ffi::AVCodecParameters) -> &[u8] {
+    if parameters.extradata.is_null() || parameters.extradata_size <= 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(parameters.extradata, parameters.extradata_size as usize) }
 }
 
 /// `bitDepthLumaMinus8` in an `hvcC` record, the byte after `chromaFormat`.
@@ -374,6 +379,11 @@ pub struct FFmpegDecoder {
     opened: OpenedDecoder,
     stream_index: usize,
     start_time: i64,
+    /// Pictures already pulled from the decoder. The next [`Self::frames`]
+    /// yields these before it receives again.
+    primed: VecDeque<avframe::Video>,
+    /// Packets the demuxer already produced that the decoder has not accepted.
+    replay: VecDeque<(usize, ffmpeg::Packet)>,
 }
 
 enum DecoderInput {
@@ -504,50 +514,153 @@ fn open_decoder(
     Ok(decoder)
 }
 
-fn stream_parameters(input: &DecoderInput) -> Result<ffmpeg::ffi::AVCodecParameters, String> {
+fn with_stream_parameters<T>(
+    input: &DecoderInput,
+    body: impl FnOnce(&ffmpeg::ffi::AVCodecParameters) -> T,
+) -> Result<T, String> {
     let input_stream = input
         .input()
         .streams()
         .best(avutil::media::Type::Video)
         .ok_or_else(|| "no video stream".to_string())?;
-    Ok(unsafe { std::ptr::read(input_stream.parameters().as_ptr()) })
+    let owned = input_stream.parameters();
+    Ok(body(unsafe { &*owned.as_ptr() }))
 }
 
-/// Sends one video packet so `get_format` can accept or reject the hardware
-/// profile, then rewinds the input. A rejection must not keep the unthreaded
-/// context that `open(false)` created.
-fn negotiation_fell_back(
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeAction {
+    FeedAnother,
+    KeepHardware,
+    ReopenSoftware,
+}
+
+/// `stop` is demuxer EOF or a decode error other than `EAGAIN`. A send or
+/// receive that only needs another packet is not a choice yet.
+fn probe_action(format_chosen: bool, software: bool, stop: bool) -> ProbeAction {
+    if !format_chosen && !stop {
+        ProbeAction::FeedAnother
+    } else if format_chosen && software {
+        ProbeAction::ReopenSoftware
+    } else {
+        ProbeAction::KeepHardware
+    }
+}
+
+fn is_eagain(error: &ffmpeg::Error) -> bool {
+    matches!(error, ffmpeg::Error::Other { errno } if *errno == EAGAIN)
+}
+
+enum Feed {
+    Accepted,
+    Stopped,
+}
+
+trait PacketSink {
+    fn sink_send(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error>;
+    fn sink_receive(&mut self, frame: &mut avframe::Video) -> Result<(), ffmpeg::Error>;
+}
+
+impl PacketSink for HwDevice {
+    fn sink_send(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
+        self.send_packet(packet)
+    }
+
+    fn sink_receive(&mut self, frame: &mut avframe::Video) -> Result<(), ffmpeg::Error> {
+        self.receive_frame(frame)
+    }
+}
+
+impl PacketSink for avcodec::decoder::Video {
+    fn sink_send(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
+        self.send_packet(packet)
+    }
+
+    fn sink_receive(&mut self, frame: &mut avframe::Video) -> Result<(), ffmpeg::Error> {
+        self.receive_frame(frame)
+    }
+}
+
+fn feed_packet(
+    sink: &mut impl PacketSink,
+    packet: &ffmpeg::Packet,
+    primed: &mut VecDeque<avframe::Video>,
+) -> Feed {
+    loop {
+        match sink.sink_send(packet) {
+            Ok(()) => loop {
+                let mut frame = avframe::Video::empty();
+                match sink.sink_receive(&mut frame) {
+                    Ok(()) => primed.push_back(frame),
+                    Err(_) => return Feed::Accepted,
+                }
+            },
+            Err(error) if is_eagain(&error) => {
+                let mut frame = avframe::Video::empty();
+                match sink.sink_receive(&mut frame) {
+                    Ok(()) => primed.push_back(frame),
+                    Err(_) => return Feed::Stopped,
+                }
+            }
+            Err(_) => return Feed::Stopped,
+        }
+    }
+}
+
+struct Negotiation {
+    action: ProbeAction,
+    sent: Vec<(usize, ffmpeg::Packet)>,
+    unsent: Vec<(usize, ffmpeg::Packet)>,
+    primed: VecDeque<avframe::Video>,
+}
+
+/// Feeds packets until `get_format` chooses a pixel format, the demuxer ends,
+/// or decoding returns an error other than `EAGAIN`.
+///
+/// The demuxer is left where the read stopped. Seeking back to timestamp zero
+/// fails for a non-seekable input and drops pictures that start before zero.
+/// A hardware choice keeps this decoder, which already holds every accepted
+/// packet. A software choice replays the retained copies into a new decoder.
+fn negotiate(
     device: &mut HwDevice,
     input: &mut DecoderInput,
     stream_index: usize,
-) -> Result<bool, String> {
-    let mut read_any = false;
-    {
-        let decoder = device.video_mut();
-        let packets = input.packets();
-        for next in packets {
-            read_any = true;
-            let (index, packet) = next.map_err(|error| error.to_string())?;
-            if index != stream_index {
-                continue;
-            }
-            if decoder.send_packet(&packet).is_err() {
-                break;
-            }
-            let mut frame = avframe::Video::empty();
-            match decoder.receive_frame(&mut frame) {
-                Ok(()) | Err(_) => {}
-            }
+) -> Result<Negotiation, String> {
+    let mut sent = Vec::new();
+    let mut unsent = Vec::new();
+    let mut primed = VecDeque::new();
+    let mut stop = false;
+    let mut packets = input.packets();
+    loop {
+        if probe_action(device.format_chosen(), device.is_software_fallback(), stop)
+            != ProbeAction::FeedAnother
+        {
             break;
         }
+        let Some(next) = packets.next() else {
+            stop = true;
+            continue;
+        };
+        let (index, packet) = next.map_err(|error| error.to_string())?;
+        if index != stream_index {
+            sent.push((index, packet));
+            continue;
+        }
+        let feed = feed_packet(device, &packet, &mut primed);
+        match feed {
+            Feed::Accepted => sent.push((index, packet)),
+            Feed::Stopped => {
+                unsent.push((index, packet));
+                stop = true;
+            }
+        }
     }
-    if read_any {
-        device.video_mut().flush();
-        input
-            .seek(0)
-            .map_err(|error| format!("rewind after hardware negotiation / {error}"))?;
-    }
-    Ok(device.is_software_fallback())
+    let action = probe_action(device.format_chosen(), device.is_software_fallback(), true);
+    Ok(Negotiation {
+        action,
+        sent,
+        unsent,
+        primed,
+    })
 }
 
 impl FFmpegDecoder {
@@ -565,6 +678,8 @@ impl FFmpegDecoder {
                 start_time: demuxer.start_time(),
                 input: DecoderInput::Scripted(demuxer),
                 stream_index: 0,
+                primed: VecDeque::new(),
+                replay: VecDeque::new(),
             });
         }
 
@@ -650,6 +765,8 @@ impl FFmpegDecoder {
         let exceeds_hw_limits =
             width > hw_caps.max_width || height > hw_caps.max_height || !hw_caps.supports_hw_decode;
 
+        let mut primed = VecDeque::new();
+        let mut replay = VecDeque::new();
         let opened = match hw_device_type {
             Some(_) if exceeds_hw_limits => {
                 warn!(
@@ -660,43 +777,63 @@ impl FFmpegDecoder {
             }
             Some(hw_device_type) => {
                 let decoder = open_decoder(&input, false, width, height)?;
-                let parameters = stream_parameters(&input)?;
-                if hw_device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI
-                    && bit_depth_above_8(decoder.format(), &parameters)
-                {
+                let format = decoder.format();
+                let (above_8, full_chroma) = with_stream_parameters(&input, |parameters| {
+                    (
+                        bit_depth_above_8(
+                            format,
+                            parameters.codec_id,
+                            parameter_extradata(parameters),
+                        ),
+                        chroma_is_420(format, parameters) == Some(false),
+                    )
+                })?;
+                if hw_device_type == AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI && above_8 {
                     info!("Video {width}x{height} is above 8-bit, using software decode");
                     return Ok(FFmpegDecoder {
                         opened: OpenedDecoder::Software(open_decoder(&input, true, width, height)?),
                         input,
                         stream_index,
                         start_time,
+                        primed,
+                        replay,
                     });
                 }
-                if chroma_is_420(decoder.format(), &parameters) == Some(false) {
+                if full_chroma {
                     info!("Video {width}x{height} has full chroma, using software decode");
                     return Ok(FFmpegDecoder {
                         opened: OpenedDecoder::Software(open_decoder(&input, true, width, height)?),
                         input,
                         stream_index,
                         start_time,
+                        primed,
+                        replay,
                     });
                 }
                 match decoder.try_use_hw_device_with(hw_device_type, vaapi_node) {
                     Ok(mut device) => {
-                        // get_format runs on the first packet. A profile FFmpeg
-                        // will not decode in hardware is already inside a context
-                        // opened without software threads, so replay that stream
-                        // on a threaded software decoder.
-                        if negotiation_fell_back(&mut device, &mut input, stream_index)? {
+                        let negotiation = negotiate(&mut device, &mut input, stream_index)?;
+                        if negotiation.action == ProbeAction::ReopenSoftware {
+                            drop(device);
                             warn!(
                                 "Hardware format was rejected, reopening with software threading"
                             );
-                            OpenedDecoder::Software(open_decoder(&input, true, width, height)?)
+                            let mut software = open_decoder(&input, true, width, height)?;
+                            replay_retained(
+                                &mut software,
+                                negotiation.sent.iter().chain(negotiation.unsent.iter()),
+                                stream_index,
+                                &mut primed,
+                                &mut replay,
+                            );
+                            OpenedDecoder::Software(software)
                         } else {
                             info!(
                                 "Using hardware acceleration for {width}x{height} video (device: {:?})",
                                 hw_device_type
                             );
+                            primed = negotiation.primed;
+                            replay = VecDeque::from(negotiation.unsent);
                             OpenedDecoder::Hardware(device)
                         }
                     }
@@ -716,6 +853,8 @@ impl FFmpegDecoder {
             opened,
             stream_index,
             start_time,
+            primed,
+            replay,
         })
     }
 
@@ -731,9 +870,12 @@ impl FFmpegDecoder {
 
         match &mut self.opened {
             OpenedDecoder::Software(video) => video.flush(),
-            OpenedDecoder::Hardware(device) => device.video_mut().flush(),
+            OpenedDecoder::Hardware(device) => device.flush(),
         }
-        self.input.seek(position)
+        self.input.seek(position)?;
+        self.primed.clear();
+        self.replay.clear();
+        Ok(())
     }
 
     pub fn frames(&mut self) -> FramesIter<'_> {
@@ -743,6 +885,8 @@ impl FFmpegDecoder {
                 OpenedDecoder::Hardware(device) => FrameSource::Hardware(device),
             },
             packets: self.input.packets(),
+            primed: &mut self.primed,
+            replay: &mut self.replay,
             stream_index: self.stream_index,
             eof_sent: false,
         }
@@ -792,15 +936,75 @@ enum FrameSource<'a> {
 pub struct FramesIter<'a> {
     source: FrameSource<'a>,
     packets: DecoderPackets<'a>,
+    primed: &'a mut VecDeque<avframe::Video>,
+    replay: &'a mut VecDeque<(usize, ffmpeg::Packet)>,
     stream_index: usize,
     eof_sent: bool,
 }
 
+fn replay_retained<'a>(
+    decoder: &mut avcodec::decoder::Video,
+    packets: impl Iterator<Item = &'a (usize, ffmpeg::Packet)>,
+    stream_index: usize,
+    primed: &mut VecDeque<avframe::Video>,
+    replay: &mut VecDeque<(usize, ffmpeg::Packet)>,
+) {
+    let mut pending = packets.filter(move |packet| packet.0 == stream_index);
+    loop {
+        let Some((_, packet)) = pending.next() else {
+            break;
+        };
+        if matches!(feed_packet(decoder, packet, primed), Feed::Accepted) {
+            continue;
+        }
+        replay.push_back((stream_index, packet.clone()));
+        for (_, packet) in pending {
+            replay.push_back((stream_index, packet.clone()));
+        }
+        break;
+    }
+}
+
 impl FramesIter<'_> {
-    fn video_mut(&mut self) -> &mut avcodec::decoder::Video {
+    fn receive_frame(&mut self, frame: &mut avframe::Video) -> Result<(), ffmpeg::Error> {
         match &mut self.source {
-            FrameSource::Plain(video) => video,
-            FrameSource::Hardware(device) => device.video_mut(),
+            FrameSource::Plain(video) => video.receive_frame(frame),
+            FrameSource::Hardware(device) => device.receive_frame(frame),
+        }
+    }
+
+    fn send_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
+        match &mut self.source {
+            FrameSource::Plain(video) => video.send_packet(packet),
+            FrameSource::Hardware(device) => device.send_packet(packet),
+        }
+    }
+
+    fn send_eof(&mut self) -> Result<(), ffmpeg::Error> {
+        match &mut self.source {
+            FrameSource::Plain(video) => video.send_eof(),
+            FrameSource::Hardware(device) => device.send_eof(),
+        }
+    }
+
+    fn next_packet(&mut self) -> Option<Result<(usize, ffmpeg::Packet), ffmpeg::Error>> {
+        if let Some(packet) = self.replay.pop_front() {
+            return Some(Ok(packet));
+        }
+        self.packets.next()
+    }
+
+    fn publish(&self, frame: avframe::Video) -> Option<Result<avframe::Video, FrameError>> {
+        match &self.source {
+            FrameSource::Hardware(hw_device) => match hw_device.get_hwframe(&frame) {
+                Ok(Some(downloaded)) => Some(Ok(downloaded)),
+                Ok(None) => Some(Ok(frame)),
+                Err(error) => {
+                    warn!("hardware frame download failed: {error}");
+                    Some(Err(FrameError::HardwareTransfer))
+                }
+            },
+            FrameSource::Plain(_) => Some(Ok(frame)),
         }
     }
 
@@ -833,23 +1037,15 @@ impl<'a> Iterator for FramesIter<'a> {
             return demuxer.next_frame();
         }
 
+        if let Some(frame) = self.primed.pop_front() {
+            return self.publish(frame);
+        }
+
         let mut frame = avframe::Video::empty();
 
         loop {
-            match self.video_mut().receive_frame(&mut frame) {
-                Ok(()) => {
-                    return match &self.source {
-                        FrameSource::Hardware(hw_device) => match hw_device.get_hwframe(&frame) {
-                            Ok(Some(downloaded)) => Some(Ok(downloaded)),
-                            Ok(None) => Some(Ok(frame)),
-                            Err(error) => {
-                                warn!("hardware frame download failed: {error}");
-                                Some(Err(FrameError::HardwareTransfer))
-                            }
-                        },
-                        FrameSource::Plain(_) => Some(Ok(frame)),
-                    };
-                }
+            match self.receive_frame(&mut frame) {
+                Ok(()) => return self.publish(frame),
                 Err(ffmpeg::Error::Eof) => {
                     return None;
                 }
@@ -859,13 +1055,13 @@ impl<'a> Iterator for FramesIter<'a> {
 
             // Frame threads hold up to thread_count - 1 decoded frames; only
             // an end-of-stream signal drains them at the end of the input.
-            let (stream_index, packet) = match self.packets.next() {
+            let (stream_index, packet) = match self.next_packet() {
                 Some(Ok(packet)) => packet,
                 Some(Err(error)) => return Some(Err(FrameError::Decode(error))),
                 None if self.eof_sent => return None,
                 None => {
                     self.eof_sent = true;
-                    match self.video_mut().send_eof() {
+                    match self.send_eof() {
                         Ok(()) => continue,
                         Err(ffmpeg::Error::Eof) => return None,
                         Err(error) => return Some(Err(FrameError::Decode(error))),
@@ -877,7 +1073,7 @@ impl<'a> Iterator for FramesIter<'a> {
                 continue;
             };
 
-            match self.video_mut().send_packet(&packet) {
+            match self.send_packet(&packet) {
                 Ok(_) => {}
                 Err(ffmpeg::Error::Eof) => return None,
                 Err(ffmpeg::Error::Other { errno }) if errno == EAGAIN => {}
@@ -966,34 +1162,45 @@ mod tests {
 
     #[test]
     fn main10_and_high10_records_are_above_8_bit() {
-        let empty: ffmpeg::ffi::AVCodecParameters = unsafe { std::mem::zeroed() };
-        assert!(bit_depth_above_8(avformat::Pixel::YUV420P10LE, &empty));
-        assert!(bit_depth_above_8(avformat::Pixel::P010LE, &empty));
-        assert!(!bit_depth_above_8(avformat::Pixel::NV12, &empty));
-        assert!(!bit_depth_above_8(avformat::Pixel::YUV420P, &empty));
-        let mut coded_as_rgb = empty;
-        coded_as_rgb.bits_per_coded_sample = 24;
-        assert!(!bit_depth_above_8(avformat::Pixel::YUV420P, &coded_as_rgb));
-        assert!(!bit_depth_above_8(avformat::Pixel::None, &coded_as_rgb));
+        let none = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_NONE;
+        let h264 = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264;
+        let hevc = ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC;
+        assert!(bit_depth_above_8(avformat::Pixel::YUV420P10LE, none, &[]));
+        assert!(bit_depth_above_8(avformat::Pixel::P010LE, none, &[]));
+        assert!(!bit_depth_above_8(avformat::Pixel::NV12, h264, &[]));
+        assert!(!bit_depth_above_8(avformat::Pixel::YUV420P, h264, &[]));
+        // No configuration record and an unknown format is not above 8-bit.
+        // The MP4 sample-entry value 24 never reaches this parser.
+        assert!(!bit_depth_above_8(avformat::Pixel::None, h264, &[]));
 
-        let mut hevc = vec![0u8; 23];
-        hevc[0] = 1;
-        hevc[16] = 1;
-        hevc[17] = 2;
-        let parameters =
-            parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC, &mut hevc);
-        assert!(bit_depth_above_8(avformat::Pixel::None, &parameters));
-        hevc[17] = 0;
-        let parameters =
-            parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_HEVC, &mut hevc);
-        assert!(!bit_depth_above_8(avformat::Pixel::None, &parameters));
+        let mut record = vec![0u8; 23];
+        record[0] = 1;
+        record[16] = 1;
+        record[17] = 2;
+        assert!(bit_depth_above_8(avformat::Pixel::None, hevc, &record));
+        record[17] = 0;
+        assert!(!bit_depth_above_8(avformat::Pixel::None, hevc, &record));
 
         // High 10: profile 110, seq_parameter_set_id 0, chroma 4:2:0,
         // bit_depth_luma_minus8 2.
-        let mut high10 = avc_record(&[0x67, 110, 0, 31, 0b1010_0110]);
-        let parameters =
-            parameters_with_record(ffmpeg::ffi::AVCodecID::AV_CODEC_ID_H264, &mut high10);
-        assert!(bit_depth_above_8(avformat::Pixel::None, &parameters));
+        let high10 = avc_record(&[0x67, 110, 0, 31, 0b1010_0110]);
+        assert!(bit_depth_above_8(avformat::Pixel::None, h264, &high10));
+    }
+
+    #[test]
+    fn null_extradata_is_an_empty_config_slice() {
+        let parameters: ffmpeg::ffi::AVCodecParameters = unsafe { std::mem::zeroed() };
+        assert!(parameter_extradata(&parameters).is_empty());
+    }
+
+    #[test]
+    fn probe_keeps_feeding_until_get_format_chooses() {
+        assert_eq!(probe_action(false, false, false), ProbeAction::FeedAnother);
+        assert_eq!(probe_action(false, true, false), ProbeAction::FeedAnother);
+        assert_eq!(probe_action(false, false, true), ProbeAction::KeepHardware);
+        assert_eq!(probe_action(true, false, true), ProbeAction::KeepHardware);
+        assert_eq!(probe_action(true, true, false), ProbeAction::ReopenSoftware);
+        assert_eq!(probe_action(true, true, true), ProbeAction::ReopenSoftware);
     }
 
     #[test]
@@ -1066,12 +1273,21 @@ mod tests {
             .streams()
             .best(avutil::media::Type::Video)
             .expect("video stream");
-        let parameters = unsafe { std::ptr::read(stream.parameters().as_ptr()) };
-        let coded = parameters.bits_per_coded_sample;
+        let owned = stream.parameters();
+        let (coded, codec_id, extradata) = {
+            let raw = unsafe { &*owned.as_ptr() };
+            (
+                raw.bits_per_coded_sample,
+                raw.codec_id,
+                parameter_extradata(raw).to_vec(),
+            )
+        };
+        drop(owned);
+        drop(input);
         let mut decoder =
             FFmpegDecoder::new(&path, Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)).unwrap();
         let format = decoder.decoder().format();
-        let above = bit_depth_above_8(format, &parameters);
+        let above = bit_depth_above_8(format, codec_id, &extradata);
         assert_eq!(
             coded, 24,
             "MP4 visual sample entry is 24 bits for 8-bit H.264"
@@ -1080,7 +1296,6 @@ mod tests {
             !above,
             "{format:?} with bits_per_coded_sample={coded} must stay VAAPI-eligible"
         );
-        drop(input);
         let pictures = decode_pictures(&mut decoder);
         assert_eq!(pictures.len(), 4);
         for picture in &pictures {

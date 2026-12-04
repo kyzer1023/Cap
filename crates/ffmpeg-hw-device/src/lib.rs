@@ -28,6 +28,9 @@ const PREFERRED_VAAPI_DRIVERS: &[&str] = &["i915", "xe", "amdgpu", "radeon"];
 struct HwCallbackState {
     hw_format: AVPixelFormat,
     software_fallback: AtomicBool,
+    /// Set only after `get_format` returns a pixel format. `software_fallback`
+    /// stays false both before that call and after a hardware choice.
+    format_chosen: AtomicBool,
 }
 
 /// Named path from the caller or `CAP_VAAPI_DEVICE`. `None` means scan render
@@ -140,6 +143,7 @@ unsafe extern "C" fn get_format(
             if *fmt == expected && expected != AVPixelFormat::AV_PIX_FMT_NONE {
                 if let Some(state) = callback_state(ctx) {
                     state.software_fallback.store(false, Ordering::Relaxed);
+                    state.format_chosen.store(true, Ordering::Relaxed);
                 }
                 return *fmt;
             }
@@ -157,6 +161,7 @@ unsafe extern "C" fn get_format(
         );
         if let Some(state) = callback_state(ctx) {
             state.software_fallback.store(true, Ordering::Relaxed);
+            state.format_chosen.store(true, Ordering::Relaxed);
         }
         avcodec_default_get_format(ctx, pix_fmts)
     }
@@ -180,6 +185,16 @@ unsafe fn detach_callback(context: *mut AVCodecContext) {
     }
 }
 
+/// Hardware decoder bound to the callback state installed in its codec context.
+///
+/// Safe code cannot take the decoder out. Swapping it would leave `get_format`
+/// pointing at state this value frees on drop:
+///
+/// ```compile_fail
+/// fn swap(device: &mut ffmpeg_hw_device::HwDevice) {
+///     let _decoder = device.video_mut();
+/// }
+/// ```
 pub struct HwDevice {
     pub device_type: AVHWDeviceType,
     decoder: Option<CodecVideo>,
@@ -221,6 +236,11 @@ impl HwDevice {
         self.state.software_fallback.load(Ordering::Relaxed)
     }
 
+    /// Whether `get_format` has returned a hardware or software pixel format.
+    pub fn format_chosen(&self) -> bool {
+        self.state.format_chosen.load(Ordering::Relaxed)
+    }
+
     /// Successful VAAPI downloads. A run is hardware only when this equals
     /// the number of frames returned.
     pub fn downloads(&self) -> usize {
@@ -233,10 +253,26 @@ impl HwDevice {
             .expect("hardware device owns its decoder")
     }
 
-    pub fn video_mut(&mut self) -> &mut CodecVideo {
+    fn decoder_mut(&mut self) -> &mut CodecVideo {
         self.decoder
             .as_mut()
             .expect("hardware device owns its decoder")
+    }
+
+    pub fn send_packet(&mut self, packet: &ffmpeg::Packet) -> Result<(), ffmpeg::Error> {
+        self.decoder_mut().send_packet(packet)
+    }
+
+    pub fn receive_frame(&mut self, frame: &mut frame::Video) -> Result<(), ffmpeg::Error> {
+        self.decoder_mut().receive_frame(frame)
+    }
+
+    pub fn send_eof(&mut self) -> Result<(), ffmpeg::Error> {
+        self.decoder_mut().send_eof()
+    }
+
+    pub fn flush(&mut self) {
+        self.decoder_mut().flush();
     }
 
     /// `Ok(Some)` is a software frame downloaded from the device.
@@ -444,6 +480,7 @@ impl CodecContextExt for CodecVideo {
             let state = Arc::new(HwCallbackState {
                 hw_format: (*hw_config).pix_fmt,
                 software_fallback: AtomicBool::new(false),
+                format_chosen: AtomicBool::new(false),
             });
             let context = self.as_mut_ptr();
             install_get_format(context, &state);
@@ -525,6 +562,7 @@ mod tests {
             state: Arc::new(HwCallbackState {
                 hw_format: format,
                 software_fallback: AtomicBool::new(false),
+                format_chosen: AtomicBool::new(false),
             }),
             downloads: AtomicUsize::new(0),
         }
@@ -549,12 +587,14 @@ mod tests {
                 AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX
             );
             assert!(!device.is_software_fallback());
+            assert!(device.format_chosen());
             // FFmpeg drops a hardware format whose setup failed and asks again.
             assert_eq!(
                 get_format(ctx, offered[1..].as_ptr()),
                 AVPixelFormat::AV_PIX_FMT_YUV420P
             );
             assert!(device.is_software_fallback());
+            assert!(device.format_chosen());
             avcodec_free_context(&mut ctx);
         }
     }
@@ -597,7 +637,9 @@ mod tests {
                 AVPixelFormat::AV_PIX_FMT_YUV420P
             );
             assert!(vaapi.is_software_fallback());
+            assert!(vaapi.format_chosen());
             assert!(!cuda.is_software_fallback());
+            assert!(cuda.format_chosen());
             assert_eq!(
                 get_format(cuda_ctx, cuda_list.as_ptr()),
                 AVPixelFormat::AV_PIX_FMT_CUDA
@@ -742,25 +784,90 @@ mod tests {
     #[test]
     fn vaapi_permission_denied_comes_from_the_node_open() {
         use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!("cap-vaapi-denied-{}", std::process::id()));
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if let Ok(entries) = std::fs::read_dir(&self.0) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if let Ok(metadata) = std::fs::metadata(&path) {
+                            let mut permissions = metadata.permissions();
+                            permissions.set_mode(0o644);
+                            let _ = std::fs::set_permissions(&path, permissions);
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("cap-vaapi-perm-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+        let mut dir_permissions = std::fs::metadata(&dir).unwrap().permissions();
+        dir_permissions.set_mode(0o700);
+        std::fs::set_permissions(&dir, dir_permissions).unwrap();
+
+        let path = dir.join("node");
         std::fs::write(&path, b"x").unwrap();
-        let previous = std::fs::metadata(&path).unwrap().permissions();
-        let mut denied = previous.clone();
+        let mut denied = std::fs::metadata(&path).unwrap().permissions();
         denied.set_mode(0o000);
         std::fs::set_permissions(&path, denied).unwrap();
-        assert_eq!(
-            vaapi_node_failure(path.to_str().unwrap()),
-            "vaapi device permission denied"
-        );
-        std::fs::set_permissions(&path, previous).unwrap();
-        std::fs::remove_file(&path).unwrap();
 
-        let missing =
-            std::env::temp_dir().join(format!("cap-vaapi-missing-{}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                assert_eq!(
+                    vaapi_node_failure(path.to_str().unwrap()),
+                    "vaapi device permission denied"
+                );
+            }
+            Ok(_) => {
+                assert!(
+                    effective_uid() == 0 || cap_dac_override(),
+                    "mode 000 opened without root or CAP_DAC_OVERRIDE"
+                );
+            }
+            Err(error) => panic!("opening a mode 000 node returned {error}"),
+        }
+
+        let missing = dir.join("missing");
         assert_eq!(
             vaapi_node_failure(missing.to_str().unwrap()),
             "failed to create hw device context"
         );
+    }
+
+    #[cfg(unix)]
+    fn effective_uid() -> u32 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        status
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix("Uid:")?;
+                rest.split_whitespace().nth(1)?.parse().ok()
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// `CAP_DAC_OVERRIDE` is capability bit 1 in `CapEff`.
+    #[cfg(unix)]
+    fn cap_dac_override() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let Some(hex) = status.lines().find_map(|line| line.strip_prefix("CapEff:")) else {
+            return false;
+        };
+        let bits = u128::from_str_radix(hex.trim(), 16).unwrap_or(0);
+        bits & (1 << 1) != 0
     }
 
     #[test]
@@ -832,6 +939,7 @@ mod tests {
         let state = Arc::new(HwCallbackState {
             hw_format: AVPixelFormat::AV_PIX_FMT_VAAPI,
             software_fallback: AtomicBool::new(false),
+            format_chosen: AtomicBool::new(false),
         });
         let mut owned = HwDevice {
             device_type: AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
@@ -840,8 +948,9 @@ mod tests {
             state,
             downloads: AtomicUsize::new(0),
         };
+        let state = Arc::clone(&owned.state);
         unsafe {
-            install_get_format(owned.video_mut().as_mut_ptr(), &owned.state);
+            install_get_format(owned.decoder.as_mut().unwrap().as_mut_ptr(), &state);
             assert!((*owned.video().as_ptr()).get_format.is_some());
         }
         drop(owned);
